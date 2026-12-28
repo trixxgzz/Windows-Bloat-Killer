@@ -98,39 +98,65 @@ using System.ComponentModel;
 namespace BloatKiller {
     public class AppItem : INotifyPropertyChanged {
         private bool isSelected;
+        private bool canSelect;
 
         public event PropertyChangedEventHandler PropertyChanged;
+
+        public bool CanSelect {
+            get { return canSelect; }
+            set {
+                if (canSelect != value) {
+                    canSelect = value;
+                    if (!canSelect && isSelected) {
+                        isSelected = false;
+                        Notify("IsSelected");
+                    }
+                    Notify("CanSelect");
+                }
+            }
+        }
 
         public bool IsSelected {
             get { return isSelected; }
             set {
+                if (!canSelect) {
+                    value = false;
+                }
                 if (isSelected != value) {
                     isSelected = value;
-                    PropertyChangedEventHandler handler = PropertyChanged;
-                    if (handler != null) {
-                        handler(this, new PropertyChangedEventArgs("IsSelected"));
-                    }
+                    Notify("IsSelected");
                 }
             }
         }
 
         public string FriendlyName { get; set; }
         public string Category { get; set; }
+        public string Status { get; set; }
         public string PackageName { get; set; }
         public string Version { get; set; }
         public string ProvisionedLabel { get; set; }
         public bool IsProvisioned { get; set; }
+        public bool IsRemoved { get; set; }
         public string[] PackageFullNames { get; set; }
         public string[] ProvisionedPackageNames { get; set; }
 
         public AppItem() {
+            canSelect = true;
             FriendlyName = "";
             Category = "";
+            Status = "Installed";
             PackageName = "";
             Version = "";
             ProvisionedLabel = "";
             PackageFullNames = new string[0];
             ProvisionedPackageNames = new string[0];
+        }
+
+        private void Notify(string propertyName) {
+            PropertyChangedEventHandler handler = PropertyChanged;
+            if (handler != null) {
+                handler(this, new PropertyChangedEventArgs(propertyName));
+            }
         }
     }
 }
@@ -141,7 +167,11 @@ $script:IsAdmin = Test-WbkAdmin
 $script:AllApps = New-Object System.Collections.Generic.List[object]
 $script:VisibleApps = New-Object System.Collections.Generic.List[object]
 $script:CategoryFilter = 'All'
+$script:ViewMode = 'Installed'
 $script:SearchText = ''
+$script:LastScanPresent = 0
+$script:LastScanRemoved = 0
+$script:LastScanHid = 0
 $script:Busy = $false
 $script:ProtectedSkipped = 0
 $script:Ui = @{}
@@ -396,8 +426,8 @@ function Invoke-WbkUiPump {
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Windows Bloat Killer"
-        Height="780" Width="1180"
-        MinHeight="640" MinWidth="980"
+        Height="780" Width="1260"
+        MinHeight="640" MinWidth="1040"
         WindowStartupLocation="CenterScreen"
         Background="#0F1117"
         FontFamily="Segoe UI"
@@ -466,6 +496,11 @@ function Invoke-WbkUiPump {
       <Setter Property="FontSize" Value="12.5"/>
       <Setter Property="VerticalContentAlignment" Value="Center"/>
       <Setter Property="Cursor" Value="Hand"/>
+      <Style.Triggers>
+        <Trigger Property="IsEnabled" Value="False">
+          <Setter Property="Opacity" Value="0.35"/>
+        </Trigger>
+      </Style.Triggers>
     </Style>
     <Style TargetType="TextBox">
       <Setter Property="Background" Value="#0F1117"/>
@@ -511,6 +546,9 @@ function Invoke-WbkUiPump {
               <Trigger Property="IsSelected" Value="True">
                 <Setter TargetName="RowBd" Property="Background" Value="#23283A"/>
               </Trigger>
+              <DataTrigger Binding="{Binding IsRemoved}" Value="True">
+                <Setter Property="Opacity" Value="0.48"/>
+              </DataTrigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>
         </Setter.Value>
@@ -553,6 +591,11 @@ function Invoke-WbkUiPump {
     <Border Grid.Row="2" Background="#171A21" BorderBrush="#262B36" BorderThickness="1" CornerRadius="12" Padding="12" Margin="0,0,0,12">
       <StackPanel>
         <DockPanel Margin="0,0,0,10">
+          <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="12,0,0,0">
+            <TextBlock Text="Show" Foreground="#9CA3AF" VerticalAlignment="Center" Margin="0,0,8,0"/>
+            <Button x:Name="ViewInstalled" Content="Installed Only" Style="{StaticResource TabButton}" ToolTip="Show only apps currently present on this PC"/>
+            <Button x:Name="ViewAllMicrosoft" Content="All Microsoft Apps" Style="{StaticResource TabButton}" Margin="0" ToolTip="Also show cataloged Microsoft apps that were already removed"/>
+          </StackPanel>
           <TextBlock Text="Search" Foreground="#9CA3AF" VerticalAlignment="Center" Margin="0,0,8,0"/>
           <TextBox x:Name="SearchBox" MinWidth="240" ToolTip="Filter by friendly name or package name"/>
         </DockPanel>
@@ -576,14 +619,33 @@ function Invoke-WbkUiPump {
           <GridViewColumn Width="54" Header="">
             <GridViewColumn.CellTemplate>
               <DataTemplate>
-                <CheckBox IsChecked="{Binding IsSelected, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                <CheckBox IsChecked="{Binding IsSelected, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" IsEnabled="{Binding CanSelect}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
               </DataTemplate>
             </GridViewColumn.CellTemplate>
           </GridViewColumn>
-          <GridViewColumn Header="Friendly Name" Width="250" DisplayMemberBinding="{Binding FriendlyName}"/>
-          <GridViewColumn Header="Category" Width="160" DisplayMemberBinding="{Binding Category}"/>
-          <GridViewColumn Header="Package Name" Width="340" DisplayMemberBinding="{Binding PackageName}"/>
-          <GridViewColumn Header="Version" Width="130" DisplayMemberBinding="{Binding Version}"/>
+          <GridViewColumn Header="Friendly Name" Width="220" DisplayMemberBinding="{Binding FriendlyName}"/>
+          <GridViewColumn Header="Category" Width="150" DisplayMemberBinding="{Binding Category}"/>
+          <GridViewColumn Header="Status" Width="130">
+            <GridViewColumn.CellTemplate>
+              <DataTemplate>
+                <Border x:Name="StatusBadge" CornerRadius="999" Padding="8,2" HorizontalAlignment="Left" Background="#14532D">
+                  <TextBlock x:Name="StatusLabel" Text="{Binding Status}" FontSize="11.5" FontWeight="SemiBold" Foreground="#86EFAC"/>
+                </Border>
+                <DataTemplate.Triggers>
+                  <DataTrigger Binding="{Binding Status}" Value="Removed">
+                    <Setter TargetName="StatusBadge" Property="Background" Value="#3F1D1D"/>
+                    <Setter TargetName="StatusLabel" Property="Foreground" Value="#FCA5A5"/>
+                  </DataTrigger>
+                  <DataTrigger Binding="{Binding Status}" Value="Provisioned Only">
+                    <Setter TargetName="StatusBadge" Property="Background" Value="#3B2A12"/>
+                    <Setter TargetName="StatusLabel" Property="Foreground" Value="#FCD34D"/>
+                  </DataTrigger>
+                </DataTemplate.Triggers>
+              </DataTemplate>
+            </GridViewColumn.CellTemplate>
+          </GridViewColumn>
+          <GridViewColumn Header="Package Name" Width="300" DisplayMemberBinding="{Binding PackageName}"/>
+          <GridViewColumn Header="Version" Width="120" DisplayMemberBinding="{Binding Version}"/>
           <GridViewColumn Header="Provisioned" Width="110" DisplayMemberBinding="{Binding ProvisionedLabel}"/>
         </GridView>
       </ListView.View>
@@ -638,7 +700,8 @@ function Find-Wbk {
 
 foreach ($name in @(
     'AdminBadge','AdminBadgeText','AdminWarning','AdminWarningText',
-    'SearchBox','TabAll','TabRecommended','TabMicrosoft','TabOther',
+    'SearchBox','ViewInstalled','ViewAllMicrosoft',
+    'TabAll','TabRecommended','TabMicrosoft','TabOther',
     'BtnSelectRecommended','BtnSelectVisible','BtnClearSelection','BtnRefresh',
     'AppList','ChkProvisioned','ChkAllUsers','SelectedCountText','BtnKill',
     'StatusText','Progress','BtnToggleLog','LogPanel','LogBox'
@@ -659,10 +722,18 @@ function Set-WbkStatus {
     $script:Ui.StatusText.Text = $Message
 }
 
+function Test-WbkCanSelect {
+    param($App)
+    if ($null -eq $App) { return $false }
+    if ($App.IsRemoved) { return $false }
+    if (-not $App.CanSelect) { return $false }
+    return $true
+}
+
 function Get-WbkSelectedApps {
     $selected = New-Object System.Collections.Generic.List[object]
     foreach ($app in $script:AllApps) {
-        if ($app.IsSelected) { [void]$selected.Add($app) }
+        if ($app.IsSelected -and (Test-WbkCanSelect $app)) { [void]$selected.Add($app) }
     }
     return $selected
 }
@@ -670,7 +741,7 @@ function Get-WbkSelectedApps {
 function Update-WbkSelectedCount {
     $count = 0
     foreach ($app in $script:AllApps) {
-        if ($app.IsSelected) { $count++ }
+        if ($app.IsSelected -and (Test-WbkCanSelect $app)) { $count++ }
     }
     if ($count -eq 1) {
         $script:Ui.SelectedCountText.Text = '1 app selected'
@@ -681,6 +752,9 @@ function Update-WbkSelectedCount {
 
 function Test-WbkVisible {
     param($App)
+    if ($script:ViewMode -eq 'Installed') {
+        if ($App.IsRemoved) { return $false }
+    }
     if ($script:CategoryFilter -ne 'All') {
         if ($App.Category -ne $script:CategoryFilter) { return $false }
     }
@@ -705,6 +779,19 @@ function Update-WbkVisibleList {
     Update-WbkSelectedCount
 }
 
+function Set-WbkButtonActive {
+    param($Button, [bool]$Active)
+    if ($Active) {
+        $Button.Background = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString('#6366F1'))
+        $Button.Foreground = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString('#FFFFFF'))
+        $Button.BorderBrush = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString('#6366F1'))
+    } else {
+        $Button.Background = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString('#1C2029'))
+        $Button.Foreground = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString('#E5E7EB'))
+        $Button.BorderBrush = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString('#262B36'))
+    }
+}
+
 function Set-WbkTabVisual {
     $map = @{
         'All' = $script:Ui.TabAll
@@ -713,17 +800,22 @@ function Set-WbkTabVisual {
         'Other Store Apps' = $script:Ui.TabOther
     }
     foreach ($key in @($map.Keys)) {
-        $btn = $map[$key]
-        if ($key -eq $script:CategoryFilter) {
-            $btn.Background = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString('#6366F1'))
-            $btn.Foreground = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString('#FFFFFF'))
-            $btn.BorderBrush = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString('#6366F1'))
-        } else {
-            $btn.Background = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString('#1C2029'))
-            $btn.Foreground = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString('#E5E7EB'))
-            $btn.BorderBrush = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString('#262B36'))
-        }
+        Set-WbkButtonActive -Button $map[$key] -Active ($key -eq $script:CategoryFilter)
     }
+}
+
+function Set-WbkViewVisual {
+    Set-WbkButtonActive -Button $script:Ui.ViewInstalled -Active ($script:ViewMode -eq 'Installed')
+    Set-WbkButtonActive -Button $script:Ui.ViewAllMicrosoft -Active ($script:ViewMode -eq 'AllMicrosoft')
+}
+
+function Set-WbkViewMode {
+    param([string]$Mode)
+    if ($Mode -ne 'AllMicrosoft') { $Mode = 'Installed' }
+    $script:ViewMode = $Mode
+    Set-WbkViewVisual
+    Update-WbkVisibleList
+    Update-WbkScanStatus
 }
 
 function Set-WbkBusy {
@@ -741,6 +833,8 @@ function Set-WbkBusy {
     $script:Ui.TabRecommended.IsEnabled = $enabled
     $script:Ui.TabMicrosoft.IsEnabled = $enabled
     $script:Ui.TabOther.IsEnabled = $enabled
+    $script:Ui.ViewInstalled.IsEnabled = $enabled
+    $script:Ui.ViewAllMicrosoft.IsEnabled = $enabled
     if ($script:IsAdmin) {
         $script:Ui.ChkProvisioned.IsEnabled = $enabled
         $script:Ui.ChkAllUsers.IsEnabled = $enabled
@@ -840,6 +934,60 @@ function Get-WbkFriendly {
     return (Get-WbkFriendlyFallback $Record.Name $Record.DisplayName)
 }
 
+function Get-WbkPresentStatus {
+    param($Record)
+    if ($Record.SeenInstalled) { return 'Installed' }
+    if ($Record.ProvisionedNames.Count -gt 0) { return 'Provisioned Only' }
+    return 'Installed'
+}
+
+function New-WbkRemovedCatalogItem {
+    param([string]$PackageName, [string]$FriendlyName, [string]$Category)
+    $item = New-Object BloatKiller.AppItem
+    $item.PackageName = $PackageName
+    $item.FriendlyName = $FriendlyName
+    $item.Category = $Category
+    $item.Status = 'Removed'
+    $item.Version = '-'
+    $item.IsProvisioned = $false
+    if ($script:IsAdmin) { $item.ProvisionedLabel = 'No' }
+    else { $item.ProvisionedLabel = '-' }
+    $item.PackageFullNames = [string[]]@()
+    $item.ProvisionedPackageNames = [string[]]@()
+    $item.IsRemoved = $true
+    $item.CanSelect = $false
+    $item.IsSelected = $false
+    return $item
+}
+
+function Add-WbkRemovedCatalogApps {
+    param($Built, [hashtable]$Catalog, [string]$Category, [hashtable]$PresentKeys)
+    foreach ($pkgName in @($Catalog.Keys)) {
+        if ([string]::IsNullOrWhiteSpace($pkgName)) { continue }
+        $key = $pkgName.ToLowerInvariant()
+        if ($PresentKeys.ContainsKey($key)) { continue }
+        if (Test-WbkProtectedName $pkgName) { continue }
+        $friendly = [string]$Catalog[$pkgName]
+        if ([string]::IsNullOrWhiteSpace($friendly)) { $friendly = $pkgName }
+        $item = New-WbkRemovedCatalogItem -PackageName $pkgName -FriendlyName $friendly -Category $Category
+        [void]$Built.Add($item)
+        $PresentKeys[$key] = $true
+    }
+}
+
+function Update-WbkScanStatus {
+    $present = $script:LastScanPresent
+    $removed = $script:LastScanRemoved
+    $hid = $script:LastScanHid
+    if ($script:ViewMode -eq 'AllMicrosoft') {
+        $msg = 'Showing ' + $present + ' present apps and ' + $removed + ' removed Microsoft apps. Hid ' + $hid + ' protected system packages.'
+    } else {
+        $msg = 'Found ' + $present + ' removable apps. Hid ' + $hid + ' protected system packages.'
+    }
+    Set-WbkStatus $msg
+    return $msg
+}
+
 function Add-WbkInstalledPackages {
     param([hashtable]$Map, $Packages)
     foreach ($pkg in @($Packages)) {
@@ -865,6 +1013,9 @@ function Update-WbkScan {
     Invoke-WbkUiPump
 
     if (-not (Import-WbkAppxModule)) {
+        $script:LastScanPresent = 0
+        $script:LastScanRemoved = 0
+        $script:LastScanHid = 0
         Add-WbkLog '[ERR] Could not load the Appx module. App scanning is unavailable.'
         Set-WbkStatus 'Scan failed.'
         Update-WbkVisibleList
@@ -872,10 +1023,12 @@ function Update-WbkScan {
     }
 
     $map = @{}
+    $installedScanOk = $false
 
     try {
         $packages = @(Get-AppxPackage -ErrorAction Stop)
         Add-WbkInstalledPackages -Map $map -Packages $packages
+        $installedScanOk = $true
     } catch {
         Add-WbkLog ('[ERR] Get-AppxPackage failed: ' + $_.Exception.Message)
     }
@@ -927,20 +1080,39 @@ function Update-WbkScan {
         else { $item.ProvisionedLabel = 'No' }
         $item.PackageFullNames = [string[]]@($rec.FullNames)
         $item.ProvisionedPackageNames = [string[]]@($rec.ProvisionedNames)
+        $item.Status = [string](Get-WbkPresentStatus $rec)
+        $item.IsRemoved = $false
+        $item.CanSelect = $true
         $item.IsSelected = $false
         [void]$built.Add($item)
     }
 
-    $sorted = @($built | Sort-Object @{ Expression = { Get-WbkCategoryRank $_.Category } }, @{ Expression = { $_.FriendlyName } })
-    foreach ($item in $sorted) {
-        if ($null -ne $item) { [void]$script:AllApps.Add($item) }
+    if ($installedScanOk) {
+        $presentKeys = @{}
+        foreach ($key in @($map.Keys)) {
+            $presentKeys[$key] = $true
+        }
+        Add-WbkRemovedCatalogApps -Built $built -Catalog $script:RecommendedCatalog -Category 'Recommended Bloat' -PresentKeys $presentKeys
+        Add-WbkRemovedCatalogApps -Built $built -Catalog $script:MicrosoftCatalog -Category 'Microsoft Apps' -PresentKeys $presentKeys
     }
 
+    $sorted = @($built | Sort-Object @{ Expression = { Get-WbkCategoryRank $_.Category } }, @{ Expression = { $_.FriendlyName } })
+    $presentCount = 0
+    $removedCount = 0
+    foreach ($item in $sorted) {
+        if ($null -eq $item) { continue }
+        [void]$script:AllApps.Add($item)
+        if ($item.IsRemoved) { $removedCount++ }
+        else { $presentCount++ }
+    }
+
+    $script:LastScanPresent = $presentCount
+    $script:LastScanRemoved = $removedCount
+    $script:LastScanHid = $script:ProtectedSkipped
+
     Update-WbkVisibleList
-    $shown = $script:AllApps.Count
-    $msg = 'Found ' + $shown + ' removable apps. Hid ' + $script:ProtectedSkipped + ' protected system packages.'
-    Set-WbkStatus $msg
-    Add-WbkLog ('[OK] ' + $msg)
+    $msg = Update-WbkScanStatus
+    Add-WbkLog ('[OK] Found ' + $presentCount + ' removable apps and ' + $removedCount + ' removed catalog apps. Hid ' + $script:ProtectedSkipped + ' protected system packages.')
 }
 
 function Test-WbkStillInstalled {
@@ -1001,6 +1173,11 @@ function Test-WbkLiveProtected {
 
 function Remove-WbkApp {
     param($App, [bool]$AllUsers, [bool]$RemoveProvisioned)
+
+    if ($App.IsRemoved -or (-not $App.CanSelect)) {
+        Add-WbkLog ('[ERR] Skipped removed app: ' + $App.PackageName)
+        return 'ERR'
+    }
 
     if (Test-WbkLiveProtected -App $App -AllUsers $AllUsers) {
         Add-WbkLog ('[ERR] Blocked protected package: ' + $App.PackageName)
@@ -1110,10 +1287,7 @@ function Remove-WbkApp {
 
 function Invoke-WbkKill {
     if ($script:Busy) { return }
-    $selected = New-Object System.Collections.Generic.List[object]
-    foreach ($candidate in $script:AllApps) {
-        if ($candidate.IsSelected) { [void]$selected.Add($candidate) }
-    }
+    $selected = Get-WbkSelectedApps
     if ($selected.Count -eq 0) {
         [void][System.Windows.MessageBox]::Show($script:Window, 'Select at least one app first.', 'Windows Bloat Killer', 'OK', 'Information')
         return
@@ -1213,6 +1387,9 @@ $script:Ui.SearchBox.Add_TextChanged({
     Update-WbkVisibleList
 })
 
+$script:Ui.ViewInstalled.Add_Click({ Set-WbkViewMode 'Installed' })
+$script:Ui.ViewAllMicrosoft.Add_Click({ Set-WbkViewMode 'AllMicrosoft' })
+
 $script:Ui.TabAll.Add_Click({ $script:CategoryFilter = 'All'; Set-WbkTabVisual; Update-WbkVisibleList })
 $script:Ui.TabRecommended.Add_Click({ $script:CategoryFilter = 'Recommended Bloat'; Set-WbkTabVisual; Update-WbkVisibleList })
 $script:Ui.TabMicrosoft.Add_Click({ $script:CategoryFilter = 'Microsoft Apps'; Set-WbkTabVisual; Update-WbkVisibleList })
@@ -1220,13 +1397,15 @@ $script:Ui.TabOther.Add_Click({ $script:CategoryFilter = 'Other Store Apps'; Set
 
 $script:Ui.BtnSelectRecommended.Add_Click({
     foreach ($app in $script:AllApps) {
-        if ($app.Category -eq 'Recommended Bloat') { $app.IsSelected = $true }
+        if (($app.Category -eq 'Recommended Bloat') -and (Test-WbkCanSelect $app)) { $app.IsSelected = $true }
     }
     Update-WbkSelectedCount
 })
 
 $script:Ui.BtnSelectVisible.Add_Click({
-    foreach ($app in $script:VisibleApps) { $app.IsSelected = $true }
+    foreach ($app in $script:VisibleApps) {
+        if (Test-WbkCanSelect $app) { $app.IsSelected = $true }
+    }
     Update-WbkSelectedCount
 })
 
@@ -1284,6 +1463,7 @@ $script:Window.Add_Closing({
 })
 
 Set-WbkTabVisual
+Set-WbkViewVisual
 Add-WbkLog 'Windows Bloat Killer started.'
 if ($script:IsAdmin) {
     Add-WbkLog '[OK] Running as Administrator. Provisioned and all-user removal are available.'

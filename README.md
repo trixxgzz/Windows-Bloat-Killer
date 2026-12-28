@@ -43,6 +43,12 @@ Framework packages, packages marked non-removable, and system-signed packages th
 - **Microsoft Apps**: useful apps such as Calculator, Photos, Paint, Notepad, Snipping Tool, the Xbox app, and Game Bar. These are never selected automatically.
 - **Other Store Apps**: other removable Store or OEM apps, such as Spotify or a manufacturer companion app.
 
+## View mode
+
+The **Show** toggle in the filter bar defaults to **Installed Only**, which lists apps currently present on the PC.
+
+Switch to **All Microsoft Apps** to also list cataloged Recommended Bloat and Microsoft Apps that are no longer installed. Those rows show **Removed**, are dimmed, and cannot be selected for uninstall. Apps that are provisioned but not installed for the current user show **Provisioned Only** and can still be selected. Search and the category tabs work in both views. Seeing **Provisioned Only** requires Administrator, because provisioned packages are only scanned with elevation.
+
 ## Notes
 
 Removal cannot be undone from this tool. Apps can be reinstalled later from the Microsoft Store.
