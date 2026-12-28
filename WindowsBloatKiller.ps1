@@ -98,9 +98,8 @@ try {
     return
 }
 
-if (-not ('BloatKiller.AppItem' -as [type])) {
-  try {
-    Add-Type -Language CSharp -TypeDefinition @'
+$script:AppItemTypeName = 'BloatKiller.AppItem'
+$wbkAppItemSource = @'
 using System;
 using System.ComponentModel;
 
@@ -110,6 +109,8 @@ namespace BloatKiller {
         private bool canSelect;
 
         public event PropertyChangedEventHandler PropertyChanged;
+
+        public int SchemaVersion { get { return 2; } }
 
         public bool CanSelect {
             get { return canSelect; }
@@ -170,6 +171,25 @@ namespace BloatKiller {
     }
 }
 '@
+
+$wbkExistingAppItem = 'BloatKiller.AppItem' -as [type]
+$wbkNeedAppItem = $true
+if ($wbkExistingAppItem) {
+    try {
+        if ($wbkExistingAppItem.GetProperty('SchemaVersion')) {
+            $wbkNeedAppItem = $false
+        }
+    } catch { }
+}
+if ($wbkNeedAppItem -and $wbkExistingAppItem) {
+    # Same-session irm | iex after an older build still has the previous type loaded.
+    $script:AppItemTypeName = 'BloatKiller.AppItem2'
+    $wbkAppItemSource = $wbkAppItemSource.Replace('public class AppItem', 'public class AppItem2').Replace('public AppItem()', 'public AppItem2()')
+    $wbkNeedAppItem = -not [bool]('BloatKiller.AppItem2' -as [type])
+}
+if ($wbkNeedAppItem) {
+  try {
+    Add-Type -Language CSharp -TypeDefinition $wbkAppItemSource
   } catch {
     Write-WbkHost ('Could not compile the app list item type: ' + $_.Exception.Message)
     $ErrorActionPreference = $wbkPrevEap
@@ -335,6 +355,180 @@ function Get-WbkProp {
     } catch {
         return $null
     }
+}
+
+function Get-WbkCurrentUserSid {
+    try {
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        if ($identity -and $identity.User) { return [string]$identity.User.Value }
+    } catch { }
+    return ''
+}
+
+function ConvertTo-WbkSignatureKind {
+    param($Value)
+    if ($null -eq $Value) { return '' }
+    $text = [string]$Value
+    if ([string]::IsNullOrWhiteSpace($text)) { return '' }
+    switch -Regex ($text) {
+        '^(0|None)$' { return 'None' }
+        '^(1|Developer)$' { return 'Developer' }
+        '^(2|Enterprise)$' { return 'Enterprise' }
+        '^(3|Store)$' { return 'Store' }
+        '^(4|System)$' { return 'System' }
+        default { return $text }
+    }
+}
+
+function ConvertTo-WbkInstallState {
+    param($Value)
+    if ($null -eq $Value) { return '' }
+    $text = [string]$Value
+    if ([string]::IsNullOrWhiteSpace($text)) { return '' }
+    switch -Regex ($text) {
+        '^(0|NotInstalled)$' { return 'NotInstalled' }
+        '^(1|Staged)$' { return 'Staged' }
+        '^(2|Installed)$' { return 'Installed' }
+        '^(6|Paused)$' { return 'Paused' }
+        default { return $text }
+    }
+}
+
+function Test-WbkRegisteredState {
+    param([string]$State)
+    return (($State -eq 'Installed') -or ($State -eq 'Paused'))
+}
+
+function Test-WbkInteractiveUserSid {
+    param([string]$Sid)
+    if ([string]::IsNullOrWhiteSpace($Sid)) { return $false }
+    if ($Sid -eq 'S-1-5-18') { return $false }
+    if ($Sid -eq 'S-1-5-19') { return $false }
+    if ($Sid -eq 'S-1-5-20') { return $false }
+    if ($Sid -like 'S-1-5-80-*') { return $false }
+    if ($Sid -like 'S-1-5-21-*') { return $true }
+    if ($Sid -like 'S-1-12-1-*') { return $true }
+    return $true
+}
+
+function Get-WbkUserSidText {
+    param($UserInfo)
+    if ($null -eq $UserInfo) { return '' }
+    $sidObj = Get-WbkProp $UserInfo 'UserSecurityId'
+    if ($null -eq $sidObj) {
+        $text = [string]$UserInfo
+        if ($text -match '(S-1-[0-9-]+)') { return [string]$Matches[1] }
+        return ''
+    }
+    try {
+        $value = Get-WbkProp $sidObj 'Value'
+        if ($value) { return [string]$value }
+    } catch { }
+    $sidText = [string]$sidObj
+    if ($sidText -match '(S-1-[0-9-]+)') { return [string]$Matches[1] }
+    return $sidText
+}
+
+function Get-WbkPackageUserEntries {
+    param($Package)
+    $entries = New-Object System.Collections.Generic.List[object]
+    $raw = Get-WbkProp $Package 'PackageUserInformation'
+    if ($null -eq $raw) { return ,@($entries.ToArray()) }
+
+    $items = @()
+    if ($raw -is [string]) {
+        $items = @($raw)
+    } else {
+        try {
+            $items = @($raw)
+        } catch {
+            $items = @($raw)
+        }
+    }
+
+    foreach ($item in $items) {
+        if ($null -eq $item) { continue }
+        if ($item -is [string]) {
+            $matched = [regex]::Matches($item, '(S-1-[0-9-]+)[^:]*:\s*([A-Za-z]+)')
+            if ($matched.Count -eq 0) {
+                [void]$entries.Add(@{
+                    Sid = ''
+                    State = (ConvertTo-WbkInstallState $item)
+                })
+            } else {
+                foreach ($m in $matched) {
+                    [void]$entries.Add(@{
+                        Sid = [string]$m.Groups[1].Value
+                        State = (ConvertTo-WbkInstallState $m.Groups[2].Value)
+                    })
+                }
+            }
+            continue
+        }
+        [void]$entries.Add(@{
+            Sid = (Get-WbkUserSidText $item)
+            State = (ConvertTo-WbkInstallState (Get-WbkProp $item 'InstallState'))
+        })
+    }
+    return ,@($entries.ToArray())
+}
+
+function Get-WbkPackagePresence {
+    param(
+        $Package,
+        [string]$CurrentSid,
+        [bool]$AssumeCurrentUserIfNoUserInfo
+    )
+
+    $presence = @{
+        CurrentInstalled = $false
+        OtherInstalled = $false
+        Staged = $false
+        HasUserInfo = $false
+    }
+    if ($null -eq $Package) { return $presence }
+
+    $entries = Get-WbkPackageUserEntries -Package $Package
+    $entries = @($entries)
+    if ($entries.Count -eq 0) {
+        if ($AssumeCurrentUserIfNoUserInfo) {
+            $presence.CurrentInstalled = $true
+        } else {
+            # All-users queries should include PackageUserInformation. If it is
+            # missing, do not claim the package is installed for this user.
+            $presence.OtherInstalled = $true
+        }
+        return $presence
+    }
+
+    $presence.HasUserInfo = $true
+    foreach ($entry in $entries) {
+        if ($null -eq $entry) { continue }
+        $sid = [string]$entry.Sid
+        $state = [string]$entry.State
+        if ($state -eq 'Staged') { $presence.Staged = $true }
+        if (-not (Test-WbkRegisteredState $state)) { continue }
+
+        $isCurrent = $false
+        if ($CurrentSid -and $sid -and ($sid -ieq $CurrentSid)) { $isCurrent = $true }
+        if ($isCurrent) {
+            $presence.CurrentInstalled = $true
+        } elseif (Test-WbkInteractiveUserSid $sid) {
+            $presence.OtherInstalled = $true
+        } elseif (-not $sid) {
+            # Unknown user text with an Installed state is treated as another account.
+            $presence.OtherInstalled = $true
+        }
+    }
+    return $presence
+}
+
+function Test-WbkPackageNameMatch {
+    param($Package, [string]$Name)
+    if ($null -eq $Package) { return $false }
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $false }
+    $pkgName = [string](Get-WbkProp $Package 'Name')
+    return ($pkgName -ieq $Name)
 }
 
 function Test-WbkProtectedName {
@@ -632,7 +826,7 @@ try {
         <DockPanel Margin="0,0,0,10">
           <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="12,0,0,0">
             <TextBlock Text="Show" Foreground="#9CA3AF" VerticalAlignment="Center" Margin="0,0,8,0"/>
-            <Button x:Name="ViewInstalled" Content="Installed Only" Style="{StaticResource TabButton}" ToolTip="Show only apps currently present on this PC"/>
+            <Button x:Name="ViewInstalled" Content="Installed Only" Style="{StaticResource TabButton}" ToolTip="Show apps installed for this user, plus provisioned or other-user copies"/>
             <Button x:Name="ViewAllMicrosoft" Content="All Microsoft Apps" Style="{StaticResource TabButton}" Margin="0" ToolTip="Also show cataloged Microsoft apps that were already removed"/>
           </StackPanel>
           <TextBlock Text="Search" Foreground="#9CA3AF" VerticalAlignment="Center" Margin="0,0,8,0"/>
@@ -667,7 +861,7 @@ try {
           </GridViewColumn>
           <GridViewColumn Header="Friendly Name" Width="220" DisplayMemberBinding="{Binding FriendlyName}"/>
           <GridViewColumn Header="Category" Width="150" DisplayMemberBinding="{Binding Category}"/>
-          <GridViewColumn Header="Status" Width="130">
+          <GridViewColumn Header="Status" Width="140">
             <GridViewColumn.CellTemplate>
               <DataTemplate>
                 <Border x:Name="StatusBadge" CornerRadius="999" Padding="8,2" HorizontalAlignment="Left" Background="#14532D">
@@ -682,11 +876,15 @@ try {
                     <Setter TargetName="StatusBadge" Property="Background" Value="#3B2A12"/>
                     <Setter TargetName="StatusLabel" Property="Foreground" Value="#FCD34D"/>
                   </DataTrigger>
+                  <DataTrigger Binding="{Binding Status}" Value="Other Users">
+                    <Setter TargetName="StatusBadge" Property="Background" Value="#1E3A5F"/>
+                    <Setter TargetName="StatusLabel" Property="Foreground" Value="#93C5FD"/>
+                  </DataTrigger>
                 </DataTemplate.Triggers>
               </DataTemplate>
             </GridViewColumn.CellTemplate>
           </GridViewColumn>
-          <GridViewColumn Header="Package Name" Width="300" DisplayMemberBinding="{Binding PackageName}"/>
+          <GridViewColumn Header="Package Name" Width="290" DisplayMemberBinding="{Binding PackageName}"/>
           <GridViewColumn Header="Version" Width="120" DisplayMemberBinding="{Binding Version}"/>
           <GridViewColumn Header="Provisioned" Width="110" DisplayMemberBinding="{Binding ProvisionedLabel}"/>
         </GridView>
@@ -916,7 +1114,9 @@ function Add-WbkScanRecord {
         [bool]$IsResource,
         [string]$PackageFullName,
         [string]$ProvisionedPackageName,
-        [bool]$SeenInstalled
+        [bool]$SeenCurrentUser,
+        [bool]$SeenOtherUsers,
+        [bool]$SeenStaged
     )
 
     if ([string]::IsNullOrWhiteSpace($Name)) { return }
@@ -932,7 +1132,9 @@ function Add-WbkScanRecord {
             SignatureKind = $SignatureKind
             IsFramework = $IsFramework
             NonRemovable = $NonRemovable
-            SeenInstalled = $SeenInstalled
+            SeenCurrentUser = $SeenCurrentUser
+            SeenOtherUsers = $SeenOtherUsers
+            SeenStaged = $SeenStaged
             FullNames = New-Object System.Collections.Generic.List[string]
             ProvisionedNames = New-Object System.Collections.Generic.List[string]
         }
@@ -941,9 +1143,12 @@ function Add-WbkScanRecord {
     $rec = $Map[$key]
     if ($IsFramework) { $rec.IsFramework = $true }
     if ($NonRemovable) { $rec.NonRemovable = $true }
-    if ($SeenInstalled) { $rec.SeenInstalled = $true }
+    if ($SeenCurrentUser) { $rec.SeenCurrentUser = $true }
+    if ($SeenOtherUsers) { $rec.SeenOtherUsers = $true }
+    if ($SeenStaged) { $rec.SeenStaged = $true }
     if ((-not $rec.DisplayName) -and $DisplayName) { $rec.DisplayName = $DisplayName }
-    if ((-not $rec.Version) -and $Version) { $rec.Version = $Version }
+    if ($SeenCurrentUser -and $Version) { $rec.Version = $Version }
+    elseif ((-not $rec.Version) -and $Version) { $rec.Version = $Version }
     if ((-not $rec.Publisher) -and $Publisher) { $rec.Publisher = $Publisher }
     if ((-not $rec.SignatureKind) -and $SignatureKind) { $rec.SignatureKind = $SignatureKind }
     if ($PackageFullName -and (-not $rec.FullNames.Contains($PackageFullName))) {
@@ -952,6 +1157,15 @@ function Add-WbkScanRecord {
     if ($ProvisionedPackageName -and (-not $rec.ProvisionedNames.Contains($ProvisionedPackageName))) {
         [void]$rec.ProvisionedNames.Add($ProvisionedPackageName)
     }
+}
+
+function Test-WbkRecordPresent {
+    param($Record)
+    if ($null -eq $Record) { return $false }
+    if ($Record.SeenCurrentUser) { return $true }
+    if ($Record.SeenOtherUsers) { return $true }
+    if ($Record.ProvisionedNames -and ($Record.ProvisionedNames.Count -gt 0)) { return $true }
+    return $false
 }
 
 function Test-WbkShouldHide {
@@ -964,9 +1178,11 @@ function Test-WbkShouldHide {
     $sig = [string]$Record.SignatureKind
     if ($sig -eq 'System' -and -not $known) { return $true }
 
-    # Provisioned-only Microsoft packages that are not in the known removable catalogs
-    # are treated as system components, because their framework/system flags are not available.
-    if ((-not $Record.SeenInstalled) -and (-not $known)) {
+    # Provisioned-only or staged-only Microsoft packages that are not in the known
+    # removable catalogs are treated as system components, because their
+    # framework/system flags are not always available.
+    $registered = [bool]($Record.SeenCurrentUser -or $Record.SeenOtherUsers)
+    if ((-not $registered) -and (-not $known)) {
         if (Test-WbkMicrosoftPublisher $Record.Name $Record.Publisher) { return $true }
     }
     return $false
@@ -991,14 +1207,15 @@ function Get-WbkFriendly {
 
 function Get-WbkPresentStatus {
     param($Record)
-    if ($Record.SeenInstalled) { return 'Installed' }
+    if ($Record.SeenCurrentUser) { return 'Installed' }
+    if ($Record.SeenOtherUsers) { return 'Other Users' }
     if ($Record.ProvisionedNames.Count -gt 0) { return 'Provisioned Only' }
-    return 'Installed'
+    return 'Removed'
 }
 
 function New-WbkRemovedCatalogItem {
     param([string]$PackageName, [string]$FriendlyName, [string]$Category)
-    $item = New-Object BloatKiller.AppItem
+    $item = New-Object $script:AppItemTypeName
     $item.PackageName = $PackageName
     $item.FriendlyName = $FriendlyName
     $item.Category = $Category
@@ -1044,7 +1261,12 @@ function Update-WbkScanStatus {
 }
 
 function Add-WbkInstalledPackages {
-    param([hashtable]$Map, $Packages)
+    param(
+        [hashtable]$Map,
+        $Packages,
+        [bool]$CurrentUserScan,
+        [string]$CurrentSid
+    )
     foreach ($pkg in @($Packages)) {
         if ($null -eq $pkg) { continue }
         $name = [string](Get-WbkProp $pkg 'Name')
@@ -1053,40 +1275,45 @@ function Add-WbkInstalledPackages {
         $nonRemovable = $false
         $nr = Get-WbkProp $pkg 'NonRemovable'
         if ($null -ne $nr) { $nonRemovable = [bool]$nr }
-        $sig = [string](Get-WbkProp $pkg 'SignatureKind')
+        $sig = ConvertTo-WbkSignatureKind (Get-WbkProp $pkg 'SignatureKind')
         $version = ''
         $verObj = Get-WbkProp $pkg 'Version'
         if ($null -ne $verObj) { $version = [string]$verObj }
-        Add-WbkScanRecord -Map $Map -Name $name -DisplayName ([string](Get-WbkProp $pkg 'DisplayName')) -Version $version -Publisher ([string](Get-WbkProp $pkg 'Publisher')) -SignatureKind $sig -IsFramework $isFramework -NonRemovable $nonRemovable -IsResource $isResource -PackageFullName ([string](Get-WbkProp $pkg 'PackageFullName')) -ProvisionedPackageName '' -SeenInstalled $true
+        $presence = Get-WbkPackagePresence -Package $pkg -CurrentSid $CurrentSid -AssumeCurrentUserIfNoUserInfo $CurrentUserScan
+        Add-WbkScanRecord -Map $Map -Name $name -DisplayName ([string](Get-WbkProp $pkg 'DisplayName')) -Version $version -Publisher ([string](Get-WbkProp $pkg 'Publisher')) -SignatureKind $sig -IsFramework $isFramework -NonRemovable $nonRemovable -IsResource $isResource -PackageFullName ([string](Get-WbkProp $pkg 'PackageFullName')) -ProvisionedPackageName '' -SeenCurrentUser $presence.CurrentInstalled -SeenOtherUsers $presence.OtherInstalled -SeenStaged $presence.Staged
     }
 }
 
 function Get-WbkLivePackages {
     param([string]$Name, [bool]$AllUsers)
     if ($AllUsers -and $script:IsAdmin) {
-        return ,@(Get-AppxPackage -AllUsers -Name $Name -ErrorAction SilentlyContinue)
+        return ,@(Get-AppxPackage -AllUsers -Name $Name -ErrorAction Stop)
     }
-    return ,@(Get-AppxPackage -Name $Name -ErrorAction SilentlyContinue)
+    return ,@(Get-AppxPackage -Name $Name -ErrorAction Stop)
+}
+
+function Test-WbkLivePackageInScope {
+    param($Package, [string]$Name, [bool]$AllUsers, [string]$CurrentSid)
+    if ($null -eq $Package) { return $false }
+    if (-not (Test-WbkPackageNameMatch -Package $Package -Name $Name)) { return $false }
+    if ([bool](Get-WbkProp $Package 'IsResourcePackage')) { return $false }
+    $assumeCurrent = -not ($AllUsers -and $script:IsAdmin)
+    $presence = Get-WbkPackagePresence -Package $Package -CurrentSid $CurrentSid -AssumeCurrentUserIfNoUserInfo $assumeCurrent
+    if ($AllUsers -and $script:IsAdmin) {
+        return [bool]($presence.CurrentInstalled -or $presence.OtherInstalled)
+    }
+    return [bool]$presence.CurrentInstalled
 }
 
 function Get-WbkLiveFullNames {
     param($App, [bool]$AllUsers)
     $names = New-Object System.Collections.Generic.List[string]
-    $queried = $false
-    try {
-        $live = Get-WbkLivePackages -Name $App.PackageName -AllUsers $AllUsers
-        $queried = $true
-        foreach ($pkg in $live) {
-            if ($null -eq $pkg) { continue }
-            if ([bool](Get-WbkProp $pkg 'IsResourcePackage')) { continue }
-            $full = [string](Get-WbkProp $pkg 'PackageFullName')
-            if ($full -and (-not $names.Contains($full))) { [void]$names.Add($full) }
-        }
-    } catch { }
-    if (-not $queried) {
-        foreach ($full in @($App.PackageFullNames)) {
-            if ($full -and (-not $names.Contains([string]$full))) { [void]$names.Add([string]$full) }
-        }
+    $currentSid = Get-WbkCurrentUserSid
+    $live = Get-WbkLivePackages -Name $App.PackageName -AllUsers $AllUsers
+    foreach ($pkg in $live) {
+        if (-not (Test-WbkLivePackageInScope -Package $pkg -Name $App.PackageName -AllUsers $AllUsers -CurrentSid $currentSid)) { continue }
+        $full = [string](Get-WbkProp $pkg 'PackageFullName')
+        if ($full -and (-not $names.Contains($full))) { [void]$names.Add($full) }
     }
     return ,@($names.ToArray())
 }
@@ -1116,17 +1343,18 @@ function Update-WbkScan {
 
     $map = @{}
     $installedScanOk = $false
+    $currentSid = Get-WbkCurrentUserSid
 
     try {
         $packages = @(Get-AppxPackage -ErrorAction Stop)
-        Add-WbkInstalledPackages -Map $map -Packages $packages
+        Add-WbkInstalledPackages -Map $map -Packages $packages -CurrentUserScan $true -CurrentSid $currentSid
         $installedScanOk = $true
     } catch {
         $scanError = $_.Exception.Message
         if (Import-WbkAppxCompatModule) {
             try {
                 $packages = @(Get-AppxPackage -ErrorAction Stop)
-                Add-WbkInstalledPackages -Map $map -Packages $packages
+                Add-WbkInstalledPackages -Map $map -Packages $packages -CurrentUserScan $true -CurrentSid $currentSid
                 $installedScanOk = $true
                 Add-WbkLog '[WARN] Appx scan used the Windows PowerShell compatibility session.'
             } catch {
@@ -1140,13 +1368,13 @@ function Update-WbkScan {
     if ($script:IsAdmin) {
         try {
             $allUserPackages = @(Get-AppxPackage -AllUsers -ErrorAction Stop)
-            Add-WbkInstalledPackages -Map $map -Packages $allUserPackages
+            Add-WbkInstalledPackages -Map $map -Packages $allUserPackages -CurrentUserScan $false -CurrentSid $currentSid
         } catch {
             $allUsersError = $_.Exception.Message
             if (Import-WbkAppxCompatModule) {
                 try {
                     $allUserPackages = @(Get-AppxPackage -AllUsers -ErrorAction Stop)
-                    Add-WbkInstalledPackages -Map $map -Packages $allUserPackages
+                    Add-WbkInstalledPackages -Map $map -Packages $allUserPackages -CurrentUserScan $false -CurrentSid $currentSid
                 } catch {
                     Add-WbkLog ('[WARN] Could not list apps for all users: ' + $_.Exception.Message)
                 }
@@ -1183,7 +1411,7 @@ function Update-WbkScan {
                         $display = ([string]$provName -split '_')[0]
                     }
                     if ([string]::IsNullOrWhiteSpace($display)) { continue }
-                    Add-WbkScanRecord -Map $map -Name $display -DisplayName $display -Version $version -Publisher '' -SignatureKind '' -IsFramework $false -NonRemovable $false -IsResource $false -PackageFullName '' -ProvisionedPackageName $provName -SeenInstalled $false
+                    Add-WbkScanRecord -Map $map -Name $display -DisplayName $display -Version $version -Publisher '' -SignatureKind '' -IsFramework $false -NonRemovable $false -IsResource $false -PackageFullName '' -ProvisionedPackageName $provName -SeenCurrentUser $false -SeenOtherUsers $false -SeenStaged $false
                 }
             } catch {
                 Add-WbkLog ('[WARN] Could not read provisioned packages: ' + $_.Exception.Message)
@@ -1194,13 +1422,18 @@ function Update-WbkScan {
     }
 
     $built = New-Object System.Collections.Generic.List[object]
+    $stagedOnlySkipped = 0
     foreach ($key in @($map.Keys)) {
         $rec = $map[$key]
         if (Test-WbkShouldHide $rec) {
             $script:ProtectedSkipped++
             continue
         }
-        $item = New-Object BloatKiller.AppItem
+        if (-not (Test-WbkRecordPresent $rec)) {
+            if ($rec.SeenStaged) { $stagedOnlySkipped++ }
+            continue
+        }
+        $item = New-Object $script:AppItemTypeName
         $item.PackageName = [string]$rec.Name
         $item.FriendlyName = [string](Get-WbkFriendly $rec)
         $item.Category = [string](Get-WbkCategory $rec)
@@ -1221,7 +1454,9 @@ function Update-WbkScan {
     if ($installedScanOk) {
         $presentKeys = @{}
         foreach ($key in @($map.Keys)) {
-            $presentKeys[$key] = $true
+            $rec = $map[$key]
+            if (Test-WbkRecordPresent $rec) { $presentKeys[$key] = $true }
+            elseif (Test-WbkShouldHide $rec) { $presentKeys[$key] = $true }
         }
         Add-WbkRemovedCatalogApps -Built $built -Catalog $script:RecommendedCatalog -Category 'Recommended Bloat' -PresentKeys $presentKeys
         Add-WbkRemovedCatalogApps -Built $built -Catalog $script:MicrosoftCatalog -Category 'Microsoft Apps' -PresentKeys $presentKeys
@@ -1244,6 +1479,9 @@ function Update-WbkScan {
     Update-WbkVisibleList
     $msg = Update-WbkScanStatus
     Add-WbkLog ('[OK] Found ' + $presentCount + ' removable apps and ' + $removedCount + ' removed catalog apps. Hid ' + $script:ProtectedSkipped + ' protected system packages.')
+    if ($stagedOnlySkipped -gt 0) {
+        Add-WbkLog ('[OK] Ignored ' + $stagedOnlySkipped + ' staged package leftovers that are not installed for any user.')
+    }
     } finally {
         if ($startedBusy) { Set-WbkBusy $false }
     }
@@ -1252,15 +1490,17 @@ function Update-WbkScan {
 function Test-WbkStillInstalled {
     param($App, [bool]$AllUsers)
     $still = $false
+    $currentSid = Get-WbkCurrentUserSid
     try {
         $found = Get-WbkLivePackages -Name $App.PackageName -AllUsers $AllUsers
         foreach ($pkg in $found) {
-            if ($null -eq $pkg) { continue }
-            $isResource = [bool](Get-WbkProp $pkg 'IsResourcePackage')
-            if (-not $isResource) { $still = $true }
+            if (Test-WbkLivePackageInScope -Package $pkg -Name $App.PackageName -AllUsers $AllUsers -CurrentSid $currentSid) {
+                $still = $true
+            }
         }
     } catch {
-        $still = $false
+        # If Windows cannot confirm the package is gone, do not report success.
+        $still = $true
     }
     return $still
 }
@@ -1292,15 +1532,16 @@ function Test-WbkLiveProtected {
     param($App, [bool]$AllUsers)
     if (Test-WbkProtectedName $App.PackageName) { return $true }
     try {
-        $checkAllUsers = [bool]($script:IsAdmin -or $AllUsers)
+        $checkAllUsers = [bool]($script:IsAdmin)
         $found = Get-WbkLivePackages -Name $App.PackageName -AllUsers $checkAllUsers
         foreach ($pkg in $found) {
             if ($null -eq $pkg) { continue }
+            if (-not (Test-WbkPackageNameMatch -Package $pkg -Name $App.PackageName)) { continue }
             if ([bool](Get-WbkProp $pkg 'IsResourcePackage')) { continue }
             if ([bool](Get-WbkProp $pkg 'IsFramework')) { return $true }
             $nr = Get-WbkProp $pkg 'NonRemovable'
             if ($null -ne $nr -and [bool]$nr) { return $true }
-            $sig = [string](Get-WbkProp $pkg 'SignatureKind')
+            $sig = ConvertTo-WbkSignatureKind (Get-WbkProp $pkg 'SignatureKind')
             $known = (Test-WbkCatalogHas $script:RecommendedCatalog $App.PackageName) -or (Test-WbkCatalogHas $script:MicrosoftCatalog $App.PackageName)
             if ($sig -eq 'System' -and -not $known) { return $true }
         }
@@ -1323,18 +1564,35 @@ function Remove-WbkApp {
 
     $notes = New-Object System.Collections.Generic.List[string]
     $fullNames = @()
-    $liveNames = Get-WbkLiveFullNames -App $App -AllUsers $AllUsers
-    foreach ($full in $liveNames) {
-        if ($full) { $fullNames += [string]$full }
+    try {
+        $liveNames = Get-WbkLiveFullNames -App $App -AllUsers $AllUsers
+        foreach ($full in $liveNames) {
+            if ($full) { $fullNames += [string]$full }
+        }
+    } catch {
+        Add-WbkLog ('[ERR] ' + $App.FriendlyName + ' (' + $App.PackageName + ') - could not list installed packages: ' + $_.Exception.Message)
+        return 'ERR'
     }
 
-    if ((-not $AllUsers) -and $script:IsAdmin -and ($fullNames.Count -eq 0)) {
-        if (Test-WbkStillInstalled -App $App -AllUsers $true) {
-            if (-not $RemoveProvisioned) {
-                Add-WbkLog ('[WARN] ' + $App.FriendlyName + ' (' + $App.PackageName + ') is installed for other users. Enable Remove for all users to remove it.')
-                return 'WARN'
-            }
+    $otherUsersLeft = $false
+    if ($script:IsAdmin) {
+        $otherUsersLeft = Test-WbkStillInstalled -App $App -AllUsers $true
+        if (-not $AllUsers) {
+            $currentLeft = Test-WbkStillInstalled -App $App -AllUsers $false
+            $otherUsersLeft = [bool]($otherUsersLeft -and (-not $currentLeft))
         }
+    }
+
+    if ((-not $AllUsers) -and $script:IsAdmin -and ($fullNames.Count -eq 0) -and $otherUsersLeft) {
+        if (-not $RemoveProvisioned) {
+            Add-WbkLog ('[WARN] ' + $App.FriendlyName + ' (' + $App.PackageName + ') is installed for other users, not this account. Enable Remove for all users to remove it.')
+            return 'WARN'
+        }
+    }
+
+    if ((-not $AllUsers) -and ($fullNames.Count -eq 0) -and (-not $RemoveProvisioned) -and (-not $App.IsProvisioned) -and ($App.Status -eq 'Installed')) {
+        Add-WbkLog ('[ERR] ' + $App.FriendlyName + ' (' + $App.PackageName + ') - Windows did not find this package installed for the current user, so nothing was removed.')
+        return 'ERR'
     }
 
     foreach ($full in $fullNames) {
@@ -1394,7 +1652,7 @@ function Remove-WbkApp {
     }
 
     if ($RemoveProvisioned -and $script:IsAdmin -and $provLeft) {
-        Add-WbkLog ('[WARN] ' + $label + ' is gone for the user, but the provisioned package is still present' + $detail)
+        Add-WbkLog ('[WARN] ' + $label + ' is gone for the requested users, but the provisioned package is still present' + $detail)
         return 'WARN'
     }
 
@@ -1404,7 +1662,7 @@ function Remove-WbkApp {
     }
 
     if ($notes.Count -gt 0 -and $fullNames.Count -gt 0) {
-        # Removal reported an error, but the package is no longer installed.
+        # Removal reported an error, but the package is no longer registered for the requested users.
         Add-WbkLog ('[WARN] ' + $label + ' is no longer installed, but Windows reported: ' + $detail.TrimStart(' ', '-'))
         return 'WARN'
     }
@@ -1447,8 +1705,18 @@ function Invoke-WbkKill {
     if ($script:Ui.ChkProvisioned.IsChecked -and $script:IsAdmin) {
         $provNote = [Environment]::NewLine + 'Provisioned copies will also be removed so new users do not get these apps.'
     }
+    $otherUserNote = ''
+    if ($script:IsAdmin -and (-not ($script:Ui.ChkAllUsers.IsChecked))) {
+        $otherSelected = $false
+        foreach ($app in $selected) {
+            if ($app.Status -eq 'Other Users') { $otherSelected = $true }
+        }
+        if ($otherSelected) {
+            $otherUserNote = [Environment]::NewLine + 'Some selected apps are installed for other users, not this account. Enable Remove for all users to remove those copies.'
+        }
+    }
 
-    $message = 'Remove ' + $selected.Count + ' selected app(s) for ' + $scope + '?' + [Environment]::NewLine + [Environment]::NewLine + ($lines -join [Environment]::NewLine) + $provNote + [Environment]::NewLine + [Environment]::NewLine + 'This cannot be undone from this tool. You can reinstall apps later from the Microsoft Store.'
+    $message = 'Remove ' + $selected.Count + ' selected app(s) for ' + $scope + '?' + [Environment]::NewLine + [Environment]::NewLine + ($lines -join [Environment]::NewLine) + $provNote + $otherUserNote + [Environment]::NewLine + [Environment]::NewLine + 'This cannot be undone from this tool. You can reinstall apps later from the Microsoft Store.'
     $answer = [System.Windows.MessageBox]::Show($script:Window, $message, 'Confirm removal', 'YesNo', 'Warning')
     if ($answer -ne [System.Windows.MessageBoxResult]::Yes) {
         Add-WbkLog '[WARN] Removal cancelled.'
