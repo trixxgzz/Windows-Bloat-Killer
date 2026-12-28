@@ -1,0 +1,1309 @@
+# Windows Bloat Killer
+# Pure PowerShell. Works as a local file and when piped: irm <url> | iex
+# Windows PowerShell 5.1 and PowerShell 7+.
+# ASCII only: Windows PowerShell 5.1 misreads UTF-8 without a BOM.
+
+$wbkPrevEap = $ErrorActionPreference
+$ErrorActionPreference = 'Stop'
+
+function Write-WbkHost {
+    param([string]$Message)
+    try { Write-Host $Message } catch { }
+}
+
+function Test-WbkWindows {
+    if ($PSVersionTable.PSVersion.Major -ge 6) {
+        return [bool]$IsWindows
+    }
+    return ($env:OS -eq 'Windows_NT')
+}
+
+function Test-WbkAdmin {
+    try {
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+        return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch {
+        return $false
+    }
+}
+
+function Get-WbkScriptPath {
+    # Empty when the script is piped (irm | iex). The GUI does not depend on it.
+    try {
+        if ($MyInvocation -and $MyInvocation.MyCommand -and $MyInvocation.MyCommand.Path) {
+            return [string]$MyInvocation.MyCommand.Path
+        }
+    } catch { }
+    try {
+        if ($PSCommandPath) { return [string]$PSCommandPath }
+    } catch { }
+    return $null
+}
+
+function Get-WbkHostExe {
+    try {
+        $path = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+        if ($path) { return $path }
+    } catch { }
+    if ($PSVersionTable.PSVersion.Major -ge 6) { return 'pwsh.exe' }
+    return 'powershell.exe'
+}
+
+if (-not (Test-WbkWindows)) {
+    Write-WbkHost 'Windows Bloat Killer only runs on Windows.'
+    $ErrorActionPreference = $wbkPrevEap
+    return
+}
+
+$wbkApartment = [System.Threading.Thread]::CurrentThread.GetApartmentState()
+if ($wbkApartment -ne [System.Threading.ApartmentState]::STA) {
+    $wbkPath = Get-WbkScriptPath
+    if ($wbkPath -and (Test-Path -LiteralPath $wbkPath)) {
+        Write-WbkHost 'This session is not STA. Relaunching Windows Bloat Killer in STA mode...'
+        $wbkExe = Get-WbkHostExe
+        $wbkArgs = @('-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', $wbkPath)
+        try {
+            Start-Process -FilePath $wbkExe -ArgumentList $wbkArgs | Out-Null
+        } catch {
+            Write-WbkHost ('Could not relaunch in STA mode: ' + $_.Exception.Message)
+            Write-WbkHost 'Start Windows PowerShell normally (it uses STA) and run the script again.'
+        }
+        $ErrorActionPreference = $wbkPrevEap
+        return
+    }
+    Write-WbkHost 'Windows Bloat Killer needs an STA thread for its window.'
+    Write-WbkHost 'This PowerShell session is MTA, and the script was not started from a file, so it cannot relaunch itself.'
+    Write-WbkHost 'Open Windows PowerShell (powershell.exe), which uses STA by default, and run the command again.'
+    $ErrorActionPreference = $wbkPrevEap
+    return
+}
+
+try {
+    Add-Type -AssemblyName PresentationFramework
+    Add-Type -AssemblyName PresentationCore
+    Add-Type -AssemblyName WindowsBase
+    Add-Type -AssemblyName System.Xaml
+} catch {
+    Write-WbkHost ('Could not load the Windows desktop UI libraries: ' + $_.Exception.Message)
+    $ErrorActionPreference = $wbkPrevEap
+    return
+}
+
+if (-not ('BloatKiller.AppItem' -as [type])) {
+    Add-Type -Language CSharp -TypeDefinition @'
+using System;
+using System.ComponentModel;
+
+namespace BloatKiller {
+    public class AppItem : INotifyPropertyChanged {
+        private bool isSelected;
+
+        public event PropertyChangedEventHandler PropertyChanged;
+
+        public bool IsSelected {
+            get { return isSelected; }
+            set {
+                if (isSelected != value) {
+                    isSelected = value;
+                    PropertyChangedEventHandler handler = PropertyChanged;
+                    if (handler != null) {
+                        handler(this, new PropertyChangedEventArgs("IsSelected"));
+                    }
+                }
+            }
+        }
+
+        public string FriendlyName { get; set; }
+        public string Category { get; set; }
+        public string PackageName { get; set; }
+        public string Version { get; set; }
+        public string ProvisionedLabel { get; set; }
+        public bool IsProvisioned { get; set; }
+        public string[] PackageFullNames { get; set; }
+        public string[] ProvisionedPackageNames { get; set; }
+
+        public AppItem() {
+            FriendlyName = "";
+            Category = "";
+            PackageName = "";
+            Version = "";
+            ProvisionedLabel = "";
+            PackageFullNames = new string[0];
+            ProvisionedPackageNames = new string[0];
+        }
+    }
+}
+'@
+}
+
+$script:IsAdmin = Test-WbkAdmin
+$script:AllApps = New-Object System.Collections.Generic.List[object]
+$script:VisibleApps = New-Object System.Collections.Generic.List[object]
+$script:CategoryFilter = 'All'
+$script:SearchText = ''
+$script:Busy = $false
+$script:ProtectedSkipped = 0
+$script:Ui = @{}
+$script:Window = $null
+
+$script:ProtectedPatterns = @(
+    'Microsoft.WindowsStore',
+    'Microsoft.StorePurchaseApp',
+    'Microsoft.DesktopAppInstaller',
+    'Microsoft.VCLibs*',
+    'Microsoft.UI.Xaml*',
+    'Microsoft.NET.Native*',
+    'Microsoft.Services.Store*',
+    'Microsoft.WindowsAppRuntime*',
+    'Microsoft.SecHealthUI',
+    'Microsoft.Windows.SecHealthUI',
+    'Microsoft.Windows.ShellExperienceHost',
+    'Microsoft.Windows.StartMenuExperienceHost',
+    'Microsoft.AAD.BrokerPlugin',
+    'Microsoft.AccountsControl',
+    'Microsoft.LockApp',
+    'Microsoft.Windows.Search',
+    'Microsoft.Windows.CloudExperienceHost',
+    'Microsoft.Edge.WebView2*',
+    'Microsoft.WebMediaExtensions',
+    'Microsoft.HEIFImageExtension',
+    'Microsoft.VP9VideoExtensions',
+    'Microsoft.WebpImageExtension',
+    'Microsoft.AV1VideoExtension',
+    'Microsoft.RawImageExtension',
+    'Microsoft.HEVCVideoExtension',
+    'Microsoft.MPEG2VideoExtension',
+    'Microsoft.AVCEncoderVideoExtension',
+    'Windows.CBSPreview',
+    'windows.immersivecontrolpanel',
+    'MicrosoftWindows.Client.*',
+    'Microsoft.Win32WebViewHost',
+    'Microsoft.CredDialogHost',
+    'Microsoft.BioEnrollment',
+    'Microsoft.ECApp',
+    'Microsoft.Windows.Apprep.ChxApp',
+    'Microsoft.Windows.AssignedAccessLockApp',
+    'Microsoft.Windows.CapturePicker',
+    'Microsoft.Windows.ContentDeliveryManager',
+    'Microsoft.Windows.NarratorQuickStart',
+    'Microsoft.Windows.OOBENetworkCaptivePortal',
+    'Microsoft.Windows.OOBENetworkConnectionFlow',
+    'Microsoft.Windows.ParentalControls',
+    'Microsoft.Windows.PeopleExperienceHost',
+    'Microsoft.Windows.PinningConfirmationDialog',
+    'Microsoft.Windows.XGpuEjectDialog',
+    'Microsoft.XboxGameCallableUI',
+    'Microsoft.XboxIdentityProvider',
+    'Microsoft.GamingServices',
+    'Microsoft.Windows.CallingShellApp',
+    'Microsoft.Windows.PrintQueueActionCenter',
+    'Windows.PrintDialog',
+    'NcsiUwpApp',
+    'Microsoft.AsyncTextService',
+    'Microsoft.ApplicationCompatibilityEnhancements',
+    'Microsoft.Winget.Source',
+    'Microsoft.MicrosoftEdge',
+    'Microsoft.MicrosoftEdge.Stable',
+    'Microsoft.Edge',
+    'Microsoft.MicrosoftEdgeDevToolsClient',
+    'Microsoft.WinJS*',
+    'Microsoft.DirectX*',
+    'MicrosoftWindows.UndockedDevKit',
+    'Microsoft.Windows.SecureAssessmentBrowser',
+    'Microsoft.LanguageExperiencePack*',
+    'Microsoft.Windows.OOBE*'
+)
+
+# Recommended Bloat. The Xbox app and Game Bar are intentionally not in this list.
+$script:RecommendedCatalog = @{
+    'Clipchamp.Clipchamp' = 'Clipchamp'
+    'Microsoft.BingNews' = 'Microsoft News'
+    'Microsoft.BingWeather' = 'Microsoft Weather'
+    'Microsoft.BingSearch' = 'Bing Search'
+    'Microsoft.BingFinance' = 'Microsoft Finance'
+    'Microsoft.BingSports' = 'Microsoft Sports'
+    'Microsoft.MicrosoftSolitaireCollection' = 'Microsoft Solitaire Collection'
+    'Microsoft.549981C3F5F10' = 'Cortana'
+    'Microsoft.WindowsFeedbackHub' = 'Feedback Hub'
+    'Microsoft.GetHelp' = 'Get Help'
+    'Microsoft.Getstarted' = 'Tips'
+    'Microsoft.WindowsMaps' = 'Microsoft Maps'
+    'Microsoft.People' = 'Microsoft People'
+    'Microsoft.YourPhone' = 'Phone Link'
+    'Microsoft.PowerAutomateDesktop' = 'Power Automate'
+    'MicrosoftCorporationII.QuickAssist' = 'Quick Assist'
+    'MSTeams' = 'Microsoft Teams'
+    'MicrosoftTeams' = 'Microsoft Teams'
+    'Microsoft.Todos' = 'Microsoft To Do'
+    'MicrosoftCorporationII.MicrosoftFamily' = 'Microsoft Family'
+    'Microsoft.MicrosoftOfficeHub' = 'Microsoft 365'
+    'microsoft.windowscommunicationsapps' = 'Mail and Calendar'
+    'Microsoft.OutlookForWindows' = 'Outlook for Windows'
+    'Microsoft.ZuneMusic' = 'Groove Music'
+    'Microsoft.ZuneVideo' = 'Movies and TV'
+    'Microsoft.MixedReality.Portal' = 'Mixed Reality Portal'
+    'Microsoft.Microsoft3DViewer' = '3D Viewer'
+    'Microsoft.MSPaint' = 'Paint 3D'
+    'Microsoft.MicrosoftStickyNotes' = 'Sticky Notes'
+    'Microsoft.Windows.DevHome' = 'Dev Home'
+    'Microsoft.Copilot' = 'Copilot'
+    'Microsoft.MicrosoftJournal' = 'Journal'
+    'Microsoft.XboxSpeechToTextOverlay' = 'Xbox Speech to Text Overlay'
+    'Microsoft.XboxGameOverlay' = 'Xbox Game Overlay'
+    'Microsoft.Xbox.TCUI' = 'Xbox TCUI'
+    'Microsoft.SkypeApp' = 'Skype'
+    'Microsoft.Messaging' = 'Messaging'
+    'Microsoft.OneConnect' = 'Mobile Plans'
+    'Microsoft.Wallet' = 'Microsoft Wallet'
+    'Microsoft.3DBuilder' = '3D Builder'
+    'Microsoft.Print3D' = 'Print 3D'
+    'Microsoft.MicrosoftPowerBIForWindows' = 'Power BI'
+    'Microsoft.NetworkSpeedTest' = 'Network Speed Test'
+    'Microsoft.Office.Sway' = 'Sway'
+}
+
+$script:MicrosoftCatalog = @{
+    'Microsoft.WindowsCalculator' = 'Calculator'
+    'Microsoft.Windows.Photos' = 'Photos'
+    'Microsoft.Paint' = 'Paint'
+    'Microsoft.WindowsNotepad' = 'Notepad'
+    'Microsoft.ScreenSketch' = 'Snipping Tool'
+    'Microsoft.WindowsCamera' = 'Camera'
+    'Microsoft.WindowsAlarms' = 'Clock'
+    'Microsoft.WindowsSoundRecorder' = 'Sound Recorder'
+    'Microsoft.WindowsTerminal' = 'Windows Terminal'
+    'Microsoft.GamingApp' = 'Xbox'
+    'Microsoft.XboxApp' = 'Xbox Console Companion'
+    'Microsoft.XboxGamingOverlay' = 'Xbox Game Bar'
+    'Microsoft.Office.OneNote' = 'OneNote'
+    'Microsoft.Whiteboard' = 'Whiteboard'
+}
+
+function Get-WbkProp {
+    param($Object, [string]$Name)
+    if ($null -eq $Object) { return $null }
+    try {
+        $prop = $Object.PSObject.Properties[$Name]
+        if ($null -eq $prop) { return $null }
+        return $prop.Value
+    } catch {
+        return $null
+    }
+}
+
+function Test-WbkProtectedName {
+    param([string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $true }
+    foreach ($pattern in $script:ProtectedPatterns) {
+        if ($Name -like $pattern) { return $true }
+    }
+    return $false
+}
+
+function Get-WbkCatalogName {
+    param([hashtable]$Catalog, [string]$Name)
+    foreach ($key in $Catalog.Keys) {
+        if ($Name -ieq $key) { return [string]$Catalog[$key] }
+    }
+    return $null
+}
+
+function Test-WbkCatalogHas {
+    param([hashtable]$Catalog, [string]$Name)
+    foreach ($key in $Catalog.Keys) {
+        if ($Name -ieq $key) { return $true }
+    }
+    return $false
+}
+
+function Get-WbkFriendlyFallback {
+    param([string]$Name, [string]$DisplayName)
+    if ($DisplayName -and ($DisplayName -notlike 'ms-resource:*') -and ($DisplayName -notlike '@{*') -and ($DisplayName -ine $Name)) {
+        return $DisplayName
+    }
+    $clean = $Name
+    $clean = $clean -replace '^MicrosoftCorporationII\.', ''
+    $clean = $clean -replace '^Microsoft\.', ''
+    $clean = $clean -replace '^Clipchamp\.', ''
+    if ([string]::IsNullOrWhiteSpace($clean)) { return $Name }
+    return $clean
+}
+
+function Test-WbkMicrosoftPublisher {
+    param([string]$Name, [string]$Publisher)
+    if ($Name -like 'Microsoft.*') { return $true }
+    if ($Name -like 'MicrosoftCorporationII.*') { return $true }
+    if ($Name -like 'MicrosoftWindows.*') { return $true }
+    if ($Name -like 'Windows.*') { return $true }
+    if ($Name -like 'Clipchamp.*') { return $true }
+    if ($Publisher -and ($Publisher -match 'Microsoft')) { return $true }
+    return $false
+}
+
+function Import-WbkAppxModule {
+    try {
+        Import-Module Appx -ErrorAction Stop
+        return $true
+    } catch {
+        if ($PSVersionTable.PSVersion.Major -ge 6) {
+            try {
+                Import-Module Appx -UseWindowsPowerShell -ErrorAction Stop
+                return $true
+            } catch {
+                return $false
+            }
+        }
+        return $false
+    }
+}
+
+function Import-WbkDismModule {
+    try {
+        Import-Module Dism -ErrorAction Stop
+        return $true
+    } catch {
+        if ($PSVersionTable.PSVersion.Major -ge 6) {
+            try {
+                Import-Module Dism -UseWindowsPowerShell -ErrorAction Stop
+                return $true
+            } catch {
+                return $false
+            }
+        }
+        return $false
+    }
+}
+
+function Invoke-WbkUiPump {
+    try {
+        $frame = New-Object System.Windows.Threading.DispatcherFrame
+        $callback = [System.Windows.Threading.DispatcherOperationCallback]{
+            param($f)
+            $f.Continue = $false
+            return $null
+        }
+        [void][System.Windows.Threading.Dispatcher]::CurrentDispatcher.BeginInvoke(
+            [System.Windows.Threading.DispatcherPriority]::Background,
+            $callback,
+            $frame
+        )
+        [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+    } catch { }
+}
+
+[xml]$xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Windows Bloat Killer"
+        Height="780" Width="1180"
+        MinHeight="640" MinWidth="980"
+        WindowStartupLocation="CenterScreen"
+        Background="#0F1117"
+        FontFamily="Segoe UI"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True">
+  <Window.Resources>
+    <Style x:Key="GhostButton" TargetType="Button">
+      <Setter Property="Background" Value="#1C2029"/>
+      <Setter Property="Foreground" Value="#E5E7EB"/>
+      <Setter Property="BorderBrush" Value="#262B36"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Padding" Value="12,7"/>
+      <Setter Property="Margin" Value="0,0,8,0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="FontSize" Value="12.5"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="8" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Bd" Property="Background" Value="#262B36"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter Property="Opacity" Value="0.45"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="TabButton" TargetType="Button" BasedOn="{StaticResource GhostButton}">
+      <Setter Property="Padding" Value="12,6"/>
+    </Style>
+    <Style x:Key="DangerButton" TargetType="Button">
+      <Setter Property="Background" Value="#EF4444"/>
+      <Setter Property="Foreground" Value="White"/>
+      <Setter Property="BorderBrush" Value="#EF4444"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="Padding" Value="18,10"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="FontSize" Value="14"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="10" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Bd" Property="Background" Value="#DC2626"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter Property="Opacity" Value="0.45"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="CheckBox">
+      <Setter Property="Foreground" Value="#E5E7EB"/>
+      <Setter Property="FontSize" Value="12.5"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style TargetType="TextBox">
+      <Setter Property="Background" Value="#0F1117"/>
+      <Setter Property="Foreground" Value="#F3F4F6"/>
+      <Setter Property="BorderBrush" Value="#262B36"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Padding" Value="10,7"/>
+      <Setter Property="CaretBrush" Value="#F3F4F6"/>
+      <Setter Property="FontSize" Value="13"/>
+    </Style>
+    <Style TargetType="ListView">
+      <Setter Property="Background" Value="#171A21"/>
+      <Setter Property="Foreground" Value="#E5E7EB"/>
+      <Setter Property="BorderBrush" Value="#262B36"/>
+      <Setter Property="BorderThickness" Value="1"/>
+    </Style>
+    <Style TargetType="GridViewColumnHeader">
+      <Setter Property="Background" Value="#12151C"/>
+      <Setter Property="Foreground" Value="#9CA3AF"/>
+      <Setter Property="BorderBrush" Value="#262B36"/>
+      <Setter Property="BorderThickness" Value="0,0,0,1"/>
+      <Setter Property="Padding" Value="10,8"/>
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="HorizontalContentAlignment" Value="Left"/>
+    </Style>
+    <Style TargetType="ListViewItem">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="Foreground" Value="#E5E7EB"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="Padding" Value="4,3"/>
+      <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ListViewItem">
+            <Border x:Name="RowBd" Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}" CornerRadius="6" Margin="4,1">
+              <GridViewRowPresenter VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="RowBd" Property="Background" Value="#1E2330"/>
+              </Trigger>
+              <Trigger Property="IsSelected" Value="True">
+                <Setter TargetName="RowBd" Property="Background" Value="#23283A"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="ProgressBar">
+      <Setter Property="Background" Value="#1C2029"/>
+      <Setter Property="Foreground" Value="#6366F1"/>
+      <Setter Property="BorderBrush" Value="#262B36"/>
+      <Setter Property="Height" Value="8"/>
+    </Style>
+  </Window.Resources>
+
+  <Grid Margin="18">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="*"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+
+    <DockPanel Grid.Row="0" Margin="2,0,2,12">
+      <Border x:Name="AdminBadge" DockPanel.Dock="Right" CornerRadius="999" Padding="12,6" VerticalAlignment="Center" Background="#14532D">
+        <TextBlock x:Name="AdminBadgeText" Text="Administrator" Foreground="#86EFAC" FontWeight="SemiBold" FontSize="12"/>
+      </Border>
+      <StackPanel>
+        <TextBlock Text="Windows Bloat Killer" Foreground="#F9FAFB" FontSize="26" FontWeight="SemiBold"/>
+        <TextBlock Text="Remove Microsoft bloat and unwanted Store apps. Critical system packages stay hidden and protected." Foreground="#9CA3AF" FontSize="13" Margin="0,4,0,0"/>
+      </StackPanel>
+    </DockPanel>
+
+    <Border x:Name="AdminWarning" Grid.Row="1" Background="#3B2A12" BorderBrush="#F59E0B" BorderThickness="1" CornerRadius="10" Padding="12,9" Margin="0,0,0,12" Visibility="Collapsed">
+      <TextBlock x:Name="AdminWarningText" Foreground="#FCD34D" FontSize="12.5" TextWrapping="Wrap"
+                 Text="Not running as Administrator. You can still uninstall apps for your own user. Removing provisioned packages, and removing apps for all users, requires starting PowerShell as Administrator."/>
+    </Border>
+
+    <Border Grid.Row="2" Background="#171A21" BorderBrush="#262B36" BorderThickness="1" CornerRadius="12" Padding="12" Margin="0,0,0,12">
+      <StackPanel>
+        <DockPanel Margin="0,0,0,10">
+          <TextBlock Text="Search" Foreground="#9CA3AF" VerticalAlignment="Center" Margin="0,0,8,0"/>
+          <TextBox x:Name="SearchBox" MinWidth="240" ToolTip="Filter by friendly name or package name"/>
+        </DockPanel>
+        <WrapPanel>
+          <Button x:Name="TabAll" Content="All" Style="{StaticResource TabButton}"/>
+          <Button x:Name="TabRecommended" Content="Recommended Bloat" Style="{StaticResource TabButton}"/>
+          <Button x:Name="TabMicrosoft" Content="Microsoft Apps" Style="{StaticResource TabButton}"/>
+          <Button x:Name="TabOther" Content="Other Store Apps" Style="{StaticResource TabButton}"/>
+          <Border Width="1" Background="#262B36" Margin="6,4,14,4"/>
+          <Button x:Name="BtnSelectRecommended" Content="Select Recommended" Style="{StaticResource GhostButton}"/>
+          <Button x:Name="BtnSelectVisible" Content="Select Visible" Style="{StaticResource GhostButton}"/>
+          <Button x:Name="BtnClearSelection" Content="Clear Selection" Style="{StaticResource GhostButton}"/>
+          <Button x:Name="BtnRefresh" Content="Refresh" Style="{StaticResource GhostButton}"/>
+        </WrapPanel>
+      </StackPanel>
+    </Border>
+
+    <ListView x:Name="AppList" Grid.Row="3" SelectionMode="Extended">
+      <ListView.View>
+        <GridView>
+          <GridViewColumn Width="54" Header="">
+            <GridViewColumn.CellTemplate>
+              <DataTemplate>
+                <CheckBox IsChecked="{Binding IsSelected, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+              </DataTemplate>
+            </GridViewColumn.CellTemplate>
+          </GridViewColumn>
+          <GridViewColumn Header="Friendly Name" Width="250" DisplayMemberBinding="{Binding FriendlyName}"/>
+          <GridViewColumn Header="Category" Width="160" DisplayMemberBinding="{Binding Category}"/>
+          <GridViewColumn Header="Package Name" Width="340" DisplayMemberBinding="{Binding PackageName}"/>
+          <GridViewColumn Header="Version" Width="130" DisplayMemberBinding="{Binding Version}"/>
+          <GridViewColumn Header="Provisioned" Width="110" DisplayMemberBinding="{Binding ProvisionedLabel}"/>
+        </GridView>
+      </ListView.View>
+    </ListView>
+
+    <Border Grid.Row="4" Background="#171A21" BorderBrush="#262B36" BorderThickness="1" CornerRadius="12" Padding="12" Margin="0,12,0,0">
+      <DockPanel>
+        <Button x:Name="BtnKill" DockPanel.Dock="Right" Content="Kill Selected Bloat" Style="{StaticResource DangerButton}" VerticalAlignment="Center"/>
+        <StackPanel>
+          <CheckBox x:Name="ChkProvisioned" Content="Also remove provisioned packages (stops Windows reinstalling for new users)" Margin="0,0,0,8" ToolTipService.ShowOnDisabled="True"/>
+          <CheckBox x:Name="ChkAllUsers" Content="Remove for all users (requires Admin)" Margin="0,0,0,8" ToolTipService.ShowOnDisabled="True"/>
+          <TextBlock x:Name="SelectedCountText" Text="0 apps selected" Foreground="#C7D2FE" FontSize="13" FontWeight="SemiBold"/>
+        </StackPanel>
+      </DockPanel>
+    </Border>
+
+    <Grid Grid.Row="5" Margin="2,12,2,0">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="Auto"/>
+      </Grid.ColumnDefinitions>
+      <StackPanel>
+        <TextBlock x:Name="StatusText" Text="Ready." Foreground="#9CA3AF" FontSize="12" Margin="0,0,0,6"/>
+        <ProgressBar x:Name="Progress" Minimum="0" Maximum="100" Value="0"/>
+      </StackPanel>
+      <Button x:Name="BtnToggleLog" Grid.Column="1" Content="Hide Log" Style="{StaticResource GhostButton}" Margin="12,0,0,0" VerticalAlignment="Center"/>
+    </Grid>
+
+    <Border x:Name="LogPanel" Grid.Row="6" Background="#12151C" BorderBrush="#262B36" BorderThickness="1" CornerRadius="10" Margin="0,10,0,0" Padding="8">
+      <TextBox x:Name="LogBox" Height="140" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+               Background="#12151C" BorderThickness="0" Foreground="#D1D5DB" FontFamily="Consolas" FontSize="12"/>
+    </Border>
+  </Grid>
+</Window>
+'@
+
+try {
+    $reader = New-Object System.Xml.XmlNodeReader $xaml
+    $script:Window = [Windows.Markup.XamlReader]::Load($reader)
+} catch {
+    Write-WbkHost ('Windows Bloat Killer could not build its window: ' + $_.Exception.Message)
+    $ErrorActionPreference = $wbkPrevEap
+    return
+}
+
+function Find-Wbk {
+    param([string]$Name)
+    $ctrl = $script:Window.FindName($Name)
+    if ($null -eq $ctrl) { throw ('Missing UI element: ' + $Name) }
+    return $ctrl
+}
+
+foreach ($name in @(
+    'AdminBadge','AdminBadgeText','AdminWarning','AdminWarningText',
+    'SearchBox','TabAll','TabRecommended','TabMicrosoft','TabOther',
+    'BtnSelectRecommended','BtnSelectVisible','BtnClearSelection','BtnRefresh',
+    'AppList','ChkProvisioned','ChkAllUsers','SelectedCountText','BtnKill',
+    'StatusText','Progress','BtnToggleLog','LogPanel','LogBox'
+)) {
+    $script:Ui[$name] = Find-Wbk $name
+}
+
+function Add-WbkLog {
+    param([string]$Message)
+    $stamp = Get-Date -Format 'HH:mm:ss'
+    $line = '[' + $stamp + '] ' + $Message
+    $script:Ui.LogBox.AppendText($line + [Environment]::NewLine)
+    $script:Ui.LogBox.ScrollToEnd()
+}
+
+function Set-WbkStatus {
+    param([string]$Message)
+    $script:Ui.StatusText.Text = $Message
+}
+
+function Get-WbkSelectedApps {
+    $selected = New-Object System.Collections.Generic.List[object]
+    foreach ($app in $script:AllApps) {
+        if ($app.IsSelected) { [void]$selected.Add($app) }
+    }
+    return $selected
+}
+
+function Update-WbkSelectedCount {
+    $count = 0
+    foreach ($app in $script:AllApps) {
+        if ($app.IsSelected) { $count++ }
+    }
+    if ($count -eq 1) {
+        $script:Ui.SelectedCountText.Text = '1 app selected'
+    } else {
+        $script:Ui.SelectedCountText.Text = ([string]$count + ' apps selected')
+    }
+}
+
+function Test-WbkVisible {
+    param($App)
+    if ($script:CategoryFilter -ne 'All') {
+        if ($App.Category -ne $script:CategoryFilter) { return $false }
+    }
+    $q = $script:SearchText
+    if (-not [string]::IsNullOrWhiteSpace($q)) {
+        $q = [System.Management.Automation.WildcardPattern]::Escape($q)
+        $hitName = $App.FriendlyName -like ('*' + $q + '*')
+        $hitPkg = $App.PackageName -like ('*' + $q + '*')
+        if (-not ($hitName -or $hitPkg)) { return $false }
+    }
+    return $true
+}
+
+function Update-WbkVisibleList {
+    $visible = New-Object System.Collections.Generic.List[object]
+    foreach ($app in $script:AllApps) {
+        if (Test-WbkVisible $app) { [void]$visible.Add($app) }
+    }
+    $script:VisibleApps = $visible
+    $script:Ui.AppList.ItemsSource = $null
+    $script:Ui.AppList.ItemsSource = $visible
+    Update-WbkSelectedCount
+}
+
+function Set-WbkTabVisual {
+    $map = @{
+        'All' = $script:Ui.TabAll
+        'Recommended Bloat' = $script:Ui.TabRecommended
+        'Microsoft Apps' = $script:Ui.TabMicrosoft
+        'Other Store Apps' = $script:Ui.TabOther
+    }
+    foreach ($key in @($map.Keys)) {
+        $btn = $map[$key]
+        if ($key -eq $script:CategoryFilter) {
+            $btn.Background = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString('#6366F1'))
+            $btn.Foreground = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString('#FFFFFF'))
+            $btn.BorderBrush = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString('#6366F1'))
+        } else {
+            $btn.Background = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString('#1C2029'))
+            $btn.Foreground = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString('#E5E7EB'))
+            $btn.BorderBrush = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString('#262B36'))
+        }
+    }
+}
+
+function Set-WbkBusy {
+    param([bool]$Busy)
+    $script:Busy = $Busy
+    $enabled = -not $Busy
+    $script:Ui.BtnKill.IsEnabled = $enabled
+    $script:Ui.BtnRefresh.IsEnabled = $enabled
+    $script:Ui.BtnSelectRecommended.IsEnabled = $enabled
+    $script:Ui.BtnSelectVisible.IsEnabled = $enabled
+    $script:Ui.BtnClearSelection.IsEnabled = $enabled
+    $script:Ui.SearchBox.IsEnabled = $enabled
+    $script:Ui.AppList.IsEnabled = $enabled
+    $script:Ui.TabAll.IsEnabled = $enabled
+    $script:Ui.TabRecommended.IsEnabled = $enabled
+    $script:Ui.TabMicrosoft.IsEnabled = $enabled
+    $script:Ui.TabOther.IsEnabled = $enabled
+    if ($script:IsAdmin) {
+        $script:Ui.ChkProvisioned.IsEnabled = $enabled
+        $script:Ui.ChkAllUsers.IsEnabled = $enabled
+    }
+}
+
+function Get-WbkCategoryRank {
+    param([string]$Category)
+    if ($Category -eq 'Recommended Bloat') { return 0 }
+    if ($Category -eq 'Microsoft Apps') { return 1 }
+    return 2
+}
+
+function Add-WbkScanRecord {
+    param(
+        [hashtable]$Map,
+        [string]$Name,
+        [string]$DisplayName,
+        [string]$Version,
+        [string]$Publisher,
+        [string]$SignatureKind,
+        [bool]$IsFramework,
+        [bool]$NonRemovable,
+        [bool]$IsResource,
+        [string]$PackageFullName,
+        [string]$ProvisionedPackageName,
+        [bool]$SeenInstalled
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Name)) { return }
+    if ($IsResource) { return }
+
+    $key = $Name.ToLowerInvariant()
+    if (-not $Map.ContainsKey($key)) {
+        $Map[$key] = @{
+            Name = $Name
+            DisplayName = $DisplayName
+            Version = $Version
+            Publisher = $Publisher
+            SignatureKind = $SignatureKind
+            IsFramework = $IsFramework
+            NonRemovable = $NonRemovable
+            SeenInstalled = $SeenInstalled
+            FullNames = New-Object System.Collections.Generic.List[string]
+            ProvisionedNames = New-Object System.Collections.Generic.List[string]
+        }
+    }
+
+    $rec = $Map[$key]
+    if ($IsFramework) { $rec.IsFramework = $true }
+    if ($NonRemovable) { $rec.NonRemovable = $true }
+    if ($SeenInstalled) { $rec.SeenInstalled = $true }
+    if ((-not $rec.DisplayName) -and $DisplayName) { $rec.DisplayName = $DisplayName }
+    if ((-not $rec.Version) -and $Version) { $rec.Version = $Version }
+    if ((-not $rec.Publisher) -and $Publisher) { $rec.Publisher = $Publisher }
+    if ((-not $rec.SignatureKind) -and $SignatureKind) { $rec.SignatureKind = $SignatureKind }
+    if ($PackageFullName -and (-not $rec.FullNames.Contains($PackageFullName))) {
+        [void]$rec.FullNames.Add($PackageFullName)
+    }
+    if ($ProvisionedPackageName -and (-not $rec.ProvisionedNames.Contains($ProvisionedPackageName))) {
+        [void]$rec.ProvisionedNames.Add($ProvisionedPackageName)
+    }
+}
+
+function Test-WbkShouldHide {
+    param($Record)
+    if ($Record.IsFramework) { return $true }
+    if ($Record.NonRemovable) { return $true }
+    if (Test-WbkProtectedName $Record.Name) { return $true }
+
+    $known = (Test-WbkCatalogHas $script:RecommendedCatalog $Record.Name) -or (Test-WbkCatalogHas $script:MicrosoftCatalog $Record.Name)
+    $sig = [string]$Record.SignatureKind
+    if ($sig -eq 'System' -and -not $known) { return $true }
+
+    # Provisioned-only Microsoft packages that are not in the known removable catalogs
+    # are treated as system components, because their framework/system flags are not available.
+    if ((-not $Record.SeenInstalled) -and (-not $known)) {
+        if (Test-WbkMicrosoftPublisher $Record.Name $Record.Publisher) { return $true }
+    }
+    return $false
+}
+
+function Get-WbkCategory {
+    param($Record)
+    if (Test-WbkCatalogHas $script:RecommendedCatalog $Record.Name) { return 'Recommended Bloat' }
+    if (Test-WbkCatalogHas $script:MicrosoftCatalog $Record.Name) { return 'Microsoft Apps' }
+    if (Test-WbkMicrosoftPublisher $Record.Name $Record.Publisher) { return 'Microsoft Apps' }
+    return 'Other Store Apps'
+}
+
+function Get-WbkFriendly {
+    param($Record)
+    $friendly = Get-WbkCatalogName $script:RecommendedCatalog $Record.Name
+    if ($friendly) { return $friendly }
+    $friendly = Get-WbkCatalogName $script:MicrosoftCatalog $Record.Name
+    if ($friendly) { return $friendly }
+    return (Get-WbkFriendlyFallback $Record.Name $Record.DisplayName)
+}
+
+function Add-WbkInstalledPackages {
+    param([hashtable]$Map, $Packages)
+    foreach ($pkg in @($Packages)) {
+        if ($null -eq $pkg) { continue }
+        $name = [string](Get-WbkProp $pkg 'Name')
+        $isFramework = [bool](Get-WbkProp $pkg 'IsFramework')
+        $isResource = [bool](Get-WbkProp $pkg 'IsResourcePackage')
+        $nonRemovable = $false
+        $nr = Get-WbkProp $pkg 'NonRemovable'
+        if ($null -ne $nr) { $nonRemovable = [bool]$nr }
+        $sig = [string](Get-WbkProp $pkg 'SignatureKind')
+        $version = ''
+        $verObj = Get-WbkProp $pkg 'Version'
+        if ($null -ne $verObj) { $version = [string]$verObj }
+        Add-WbkScanRecord -Map $Map -Name $name -DisplayName ([string](Get-WbkProp $pkg 'DisplayName')) -Version $version -Publisher ([string](Get-WbkProp $pkg 'Publisher')) -SignatureKind $sig -IsFramework $isFramework -NonRemovable $nonRemovable -IsResource $isResource -PackageFullName ([string](Get-WbkProp $pkg 'PackageFullName')) -ProvisionedPackageName '' -SeenInstalled $true
+    }
+}
+
+function Update-WbkScan {
+    $script:AllApps.Clear()
+    $script:ProtectedSkipped = 0
+    Set-WbkStatus 'Scanning installed apps...'
+    Invoke-WbkUiPump
+
+    if (-not (Import-WbkAppxModule)) {
+        Add-WbkLog '[ERR] Could not load the Appx module. App scanning is unavailable.'
+        Set-WbkStatus 'Scan failed.'
+        Update-WbkVisibleList
+        return
+    }
+
+    $map = @{}
+
+    try {
+        $packages = @(Get-AppxPackage -ErrorAction Stop)
+        Add-WbkInstalledPackages -Map $map -Packages $packages
+    } catch {
+        Add-WbkLog ('[ERR] Get-AppxPackage failed: ' + $_.Exception.Message)
+    }
+
+    if ($script:IsAdmin) {
+        try {
+            $allUserPackages = @(Get-AppxPackage -AllUsers -ErrorAction Stop)
+            Add-WbkInstalledPackages -Map $map -Packages $allUserPackages
+        } catch {
+            Add-WbkLog ('[WARN] Could not list apps for all users: ' + $_.Exception.Message)
+        }
+
+        if (Import-WbkDismModule) {
+            try {
+                $provisioned = @(Get-AppxProvisionedPackage -Online -ErrorAction Stop)
+                foreach ($prov in $provisioned) {
+                    if ($null -eq $prov) { continue }
+                    $display = [string](Get-WbkProp $prov 'DisplayName')
+                    $provName = [string](Get-WbkProp $prov 'PackageName')
+                    $version = ''
+                    $verObj = Get-WbkProp $prov 'Version'
+                    if ($null -ne $verObj) { $version = [string]$verObj }
+                    if ([string]::IsNullOrWhiteSpace($display)) { continue }
+                    Add-WbkScanRecord -Map $map -Name $display -DisplayName $display -Version $version -Publisher '' -SignatureKind '' -IsFramework $false -NonRemovable $false -IsResource $false -PackageFullName '' -ProvisionedPackageName $provName -SeenInstalled $false
+                }
+            } catch {
+                Add-WbkLog ('[WARN] Could not read provisioned packages: ' + $_.Exception.Message)
+            }
+        } else {
+            Add-WbkLog '[WARN] DISM module is unavailable, so provisioned packages were not scanned.'
+        }
+    }
+
+    $built = New-Object System.Collections.Generic.List[object]
+    foreach ($key in @($map.Keys)) {
+        $rec = $map[$key]
+        if (Test-WbkShouldHide $rec) {
+            $script:ProtectedSkipped++
+            continue
+        }
+        $item = New-Object BloatKiller.AppItem
+        $item.PackageName = [string]$rec.Name
+        $item.FriendlyName = [string](Get-WbkFriendly $rec)
+        $item.Category = [string](Get-WbkCategory $rec)
+        $item.Version = [string]$rec.Version
+        $item.IsProvisioned = ($rec.ProvisionedNames.Count -gt 0)
+        if (-not $script:IsAdmin) { $item.ProvisionedLabel = '-' }
+        elseif ($item.IsProvisioned) { $item.ProvisionedLabel = 'Yes' }
+        else { $item.ProvisionedLabel = 'No' }
+        $item.PackageFullNames = [string[]]@($rec.FullNames)
+        $item.ProvisionedPackageNames = [string[]]@($rec.ProvisionedNames)
+        $item.IsSelected = $false
+        [void]$built.Add($item)
+    }
+
+    $sorted = @($built | Sort-Object @{ Expression = { Get-WbkCategoryRank $_.Category } }, @{ Expression = { $_.FriendlyName } })
+    foreach ($item in $sorted) {
+        if ($null -ne $item) { [void]$script:AllApps.Add($item) }
+    }
+
+    Update-WbkVisibleList
+    $shown = $script:AllApps.Count
+    $msg = 'Found ' + $shown + ' removable apps. Hid ' + $script:ProtectedSkipped + ' protected system packages.'
+    Set-WbkStatus $msg
+    Add-WbkLog ('[OK] ' + $msg)
+}
+
+function Test-WbkStillInstalled {
+    param($App, [bool]$AllUsers)
+    $still = $false
+    try {
+        if ($AllUsers -and $script:IsAdmin) {
+            $found = @(Get-AppxPackage -AllUsers -Name $App.PackageName -ErrorAction SilentlyContinue)
+        } else {
+            $found = @(Get-AppxPackage -Name $App.PackageName -ErrorAction SilentlyContinue)
+        }
+        foreach ($pkg in $found) {
+            if ($null -eq $pkg) { continue }
+            $isResource = [bool](Get-WbkProp $pkg 'IsResourcePackage')
+            if (-not $isResource) { $still = $true }
+        }
+    } catch {
+        $still = $false
+    }
+    return $still
+}
+
+function Test-WbkStillProvisioned {
+    param($App)
+    if (-not $script:IsAdmin) { return $false }
+    try {
+        $provisioned = @(Get-AppxProvisionedPackage -Online -ErrorAction Stop)
+        foreach ($prov in $provisioned) {
+            if ($null -eq $prov) { continue }
+            $display = [string](Get-WbkProp $prov 'DisplayName')
+            if ($display -ieq $App.PackageName) { return $true }
+        }
+    } catch { }
+    return $false
+}
+
+function Test-WbkLiveProtected {
+    param($App, [bool]$AllUsers)
+    if (Test-WbkProtectedName $App.PackageName) { return $true }
+    try {
+        if ($AllUsers -and $script:IsAdmin) {
+            $found = @(Get-AppxPackage -AllUsers -Name $App.PackageName -ErrorAction SilentlyContinue)
+        } else {
+            $found = @(Get-AppxPackage -Name $App.PackageName -ErrorAction SilentlyContinue)
+        }
+        foreach ($pkg in $found) {
+            if ($null -eq $pkg) { continue }
+            if ([bool](Get-WbkProp $pkg 'IsFramework')) { return $true }
+            $nr = Get-WbkProp $pkg 'NonRemovable'
+            if ($null -ne $nr -and [bool]$nr) { return $true }
+            $sig = [string](Get-WbkProp $pkg 'SignatureKind')
+            $known = (Test-WbkCatalogHas $script:RecommendedCatalog $App.PackageName) -or (Test-WbkCatalogHas $script:MicrosoftCatalog $App.PackageName)
+            if ($sig -eq 'System' -and -not $known) { return $true }
+        }
+    } catch { }
+    return $false
+}
+
+function Remove-WbkApp {
+    param($App, [bool]$AllUsers, [bool]$RemoveProvisioned)
+
+    if (Test-WbkLiveProtected -App $App -AllUsers $AllUsers) {
+        Add-WbkLog ('[ERR] Blocked protected package: ' + $App.PackageName)
+        return 'ERR'
+    }
+
+    $notes = New-Object System.Collections.Generic.List[string]
+    $fullNames = @()
+    foreach ($full in @($App.PackageFullNames)) {
+        if ($full) { $fullNames += [string]$full }
+    }
+
+    if ($fullNames.Count -eq 0) {
+        try {
+            if ($AllUsers -and $script:IsAdmin) {
+                $live = @(Get-AppxPackage -AllUsers -Name $App.PackageName -ErrorAction SilentlyContinue)
+            } else {
+                $live = @(Get-AppxPackage -Name $App.PackageName -ErrorAction SilentlyContinue)
+            }
+            foreach ($pkg in $live) {
+                if ($null -eq $pkg) { continue }
+                $full = [string](Get-WbkProp $pkg 'PackageFullName')
+                if ($full) { $fullNames += $full }
+            }
+        } catch { }
+    }
+
+    foreach ($full in $fullNames) {
+        try {
+            if ($AllUsers -and $script:IsAdmin) {
+                Remove-AppxPackage -Package $full -AllUsers -ErrorAction Stop
+            } else {
+                Remove-AppxPackage -Package $full -ErrorAction Stop
+            }
+        } catch {
+            [void]$notes.Add($_.Exception.Message)
+        }
+    }
+
+    if ($RemoveProvisioned -and $script:IsAdmin) {
+        $provNames = @()
+        foreach ($pn in @($App.ProvisionedPackageNames)) {
+            if ($pn) { $provNames += [string]$pn }
+        }
+        if ($provNames.Count -eq 0 -and (Import-WbkDismModule)) {
+            try {
+                $provisioned = @(Get-AppxProvisionedPackage -Online -ErrorAction Stop)
+                foreach ($prov in $provisioned) {
+                    if ($null -eq $prov) { continue }
+                    $display = [string](Get-WbkProp $prov 'DisplayName')
+                    if ($display -ieq $App.PackageName) {
+                        $pn = [string](Get-WbkProp $prov 'PackageName')
+                        if ($pn) { $provNames += $pn }
+                    }
+                }
+            } catch { }
+        }
+        foreach ($pn in $provNames) {
+            try {
+                Remove-AppxProvisionedPackage -Online -PackageName $pn -ErrorAction Stop | Out-Null
+            } catch {
+                [void]$notes.Add('provisioned removal: ' + $_.Exception.Message)
+            }
+        }
+    }
+
+    $installedLeft = Test-WbkStillInstalled -App $App -AllUsers $AllUsers
+    $provLeft = $false
+    if ($script:IsAdmin) {
+        $provLeft = Test-WbkStillProvisioned -App $App
+    }
+
+    $label = $App.FriendlyName + ' (' + $App.PackageName + ')'
+    $detail = ''
+    if ($notes.Count -gt 0) {
+        $detail = ' - ' + ((@($notes) | Select-Object -Unique) -join '; ')
+    }
+
+    if ($installedLeft) {
+        if (-not $detail) { $detail = ' - still installed after removal' }
+        Add-WbkLog ('[ERR] ' + $label + $detail)
+        return 'ERR'
+    }
+
+    if ($RemoveProvisioned -and $script:IsAdmin -and $provLeft) {
+        Add-WbkLog ('[WARN] ' + $label + ' is gone for the user, but the provisioned package is still present' + $detail)
+        return 'WARN'
+    }
+
+    if ((-not $RemoveProvisioned) -and $provLeft -and ($fullNames.Count -eq 0)) {
+        Add-WbkLog ('[WARN] ' + $label + ' is only provisioned. Enable provisioned removal to remove it.')
+        return 'WARN'
+    }
+
+    if ($notes.Count -gt 0 -and $fullNames.Count -gt 0) {
+        # Removal reported an error, but the package is no longer installed.
+        Add-WbkLog ('[WARN] ' + $label + ' is no longer installed, but Windows reported: ' + $detail.TrimStart(' ', '-'))
+        return 'WARN'
+    }
+
+    $extra = ''
+    if ($RemoveProvisioned -and $script:IsAdmin -and $App.IsProvisioned) { $extra = ', provisioned package removed' }
+    if ($AllUsers -and $script:IsAdmin) { $extra = $extra + ', all users' }
+    Add-WbkLog ('[OK] Removed ' + $label + $extra)
+    return 'OK'
+}
+
+function Invoke-WbkKill {
+    if ($script:Busy) { return }
+    $selected = New-Object System.Collections.Generic.List[object]
+    foreach ($candidate in $script:AllApps) {
+        if ($candidate.IsSelected) { [void]$selected.Add($candidate) }
+    }
+    if ($selected.Count -eq 0) {
+        [void][System.Windows.MessageBox]::Show($script:Window, 'Select at least one app first.', 'Windows Bloat Killer', 'OK', 'Information')
+        return
+    }
+
+    $lines = New-Object System.Collections.Generic.List[string]
+    $limit = 18
+    $i = 0
+    foreach ($app in $selected) {
+        if ($i -ge $limit) { break }
+        [void]$lines.Add(' - ' + $app.FriendlyName)
+        $i++
+    }
+    if ($selected.Count -gt $limit) {
+        [void]$lines.Add(' - and ' + ($selected.Count - $limit) + ' more')
+    }
+
+    $scope = 'your user account'
+    if ($script:Ui.ChkAllUsers.IsChecked -and $script:IsAdmin) { $scope = 'all user accounts' }
+    $provNote = ''
+    if ($script:Ui.ChkProvisioned.IsChecked -and $script:IsAdmin) {
+        $provNote = [Environment]::NewLine + 'Provisioned copies will also be removed so new users do not get these apps.'
+    }
+
+    $message = 'Remove ' + $selected.Count + ' selected app(s) for ' + $scope + '?' + [Environment]::NewLine + [Environment]::NewLine + ($lines -join [Environment]::NewLine) + $provNote + [Environment]::NewLine + [Environment]::NewLine + 'This cannot be undone from this tool. You can reinstall apps later from the Microsoft Store.'
+    $answer = [System.Windows.MessageBox]::Show($script:Window, $message, 'Confirm removal', 'YesNo', 'Warning')
+    if ($answer -ne [System.Windows.MessageBoxResult]::Yes) {
+        Add-WbkLog '[WARN] Removal cancelled.'
+        return
+    }
+
+    $allUsers = [bool]($script:Ui.ChkAllUsers.IsChecked -and $script:IsAdmin)
+    $removeProv = [bool]($script:Ui.ChkProvisioned.IsChecked -and $script:IsAdmin)
+
+    Set-WbkBusy $true
+    $script:Ui.Progress.Minimum = 0
+    $script:Ui.Progress.Maximum = $selected.Count
+    $script:Ui.Progress.Value = 0
+    $ok = 0
+    $warn = 0
+    $err = 0
+    $index = 0
+
+    Add-WbkLog ('Starting removal of ' + $selected.Count + ' app(s).')
+    foreach ($app in $selected) {
+        $index++
+        Set-WbkStatus ('Removing ' + $index + ' of ' + $selected.Count + ': ' + $app.FriendlyName)
+        Invoke-WbkUiPump
+        try {
+            $result = Remove-WbkApp -App $app -AllUsers $allUsers -RemoveProvisioned $removeProv
+        } catch {
+            $result = 'ERR'
+            Add-WbkLog ('[ERR] ' + $app.FriendlyName + ' (' + $app.PackageName + ') - ' + $_.Exception.Message)
+        }
+        if ($result -eq 'OK') { $ok++ }
+        elseif ($result -eq 'WARN') { $warn++ }
+        else { $err++ }
+        $script:Ui.Progress.Value = $index
+        Invoke-WbkUiPump
+    }
+
+    $summary = 'Done. OK: ' + $ok + '  WARN: ' + $warn + '  ERR: ' + $err
+    Add-WbkLog $summary
+    Set-WbkBusy $false
+    try {
+        Update-WbkScan
+    } catch {
+        Add-WbkLog ('[ERR] Refresh after removal failed: ' + $_.Exception.Message)
+    }
+    Set-WbkStatus $summary
+}
+
+if ($script:IsAdmin) {
+    $script:Ui.AdminBadge.Background = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString('#14532D'))
+    $script:Ui.AdminBadgeText.Text = 'Administrator'
+    $script:Ui.AdminBadgeText.Foreground = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString('#86EFAC'))
+    $script:Ui.AdminWarning.Visibility = 'Collapsed'
+    $script:Ui.ChkProvisioned.IsEnabled = $true
+    $script:Ui.ChkProvisioned.IsChecked = $true
+    $script:Ui.ChkAllUsers.IsEnabled = $true
+    $script:Ui.ChkAllUsers.IsChecked = $false
+} else {
+    $script:Ui.AdminBadge.Background = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString('#3B2A12'))
+    $script:Ui.AdminBadgeText.Text = 'Not Administrator'
+    $script:Ui.AdminBadgeText.Foreground = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString('#FCD34D'))
+    $script:Ui.AdminWarning.Visibility = 'Visible'
+    $script:Ui.ChkProvisioned.IsEnabled = $false
+    $script:Ui.ChkProvisioned.IsChecked = $false
+    $script:Ui.ChkProvisioned.ToolTip = 'Run PowerShell as Administrator to remove provisioned packages.'
+    $script:Ui.ChkAllUsers.IsEnabled = $false
+    $script:Ui.ChkAllUsers.IsChecked = $false
+    $script:Ui.ChkAllUsers.ToolTip = 'Run PowerShell as Administrator to remove apps for all users.'
+}
+
+$script:Ui.SearchBox.Add_TextChanged({
+    $script:SearchText = [string]$script:Ui.SearchBox.Text
+    Update-WbkVisibleList
+})
+
+$script:Ui.TabAll.Add_Click({ $script:CategoryFilter = 'All'; Set-WbkTabVisual; Update-WbkVisibleList })
+$script:Ui.TabRecommended.Add_Click({ $script:CategoryFilter = 'Recommended Bloat'; Set-WbkTabVisual; Update-WbkVisibleList })
+$script:Ui.TabMicrosoft.Add_Click({ $script:CategoryFilter = 'Microsoft Apps'; Set-WbkTabVisual; Update-WbkVisibleList })
+$script:Ui.TabOther.Add_Click({ $script:CategoryFilter = 'Other Store Apps'; Set-WbkTabVisual; Update-WbkVisibleList })
+
+$script:Ui.BtnSelectRecommended.Add_Click({
+    foreach ($app in $script:AllApps) {
+        if ($app.Category -eq 'Recommended Bloat') { $app.IsSelected = $true }
+    }
+    Update-WbkSelectedCount
+})
+
+$script:Ui.BtnSelectVisible.Add_Click({
+    foreach ($app in $script:VisibleApps) { $app.IsSelected = $true }
+    Update-WbkSelectedCount
+})
+
+$script:Ui.BtnClearSelection.Add_Click({
+    foreach ($app in $script:AllApps) { $app.IsSelected = $false }
+    Update-WbkSelectedCount
+})
+
+$script:Ui.BtnRefresh.Add_Click({
+    if ($script:Busy) { return }
+    try {
+        Update-WbkScan
+    } catch {
+        Add-WbkLog ('[ERR] Refresh failed: ' + $_.Exception.Message)
+        Set-WbkStatus 'Scan failed.'
+    }
+})
+
+$script:Ui.BtnKill.Add_Click({
+    try {
+        Invoke-WbkKill
+    } catch {
+        Set-WbkBusy $false
+        Add-WbkLog ('[ERR] Removal failed: ' + $_.Exception.Message)
+        Set-WbkStatus 'Removal failed.'
+    }
+})
+
+$script:Ui.BtnToggleLog.Add_Click({
+    if ($script:Ui.LogPanel.Visibility -eq [System.Windows.Visibility]::Visible) {
+        $script:Ui.LogPanel.Visibility = [System.Windows.Visibility]::Collapsed
+        $script:Ui.BtnToggleLog.Content = 'Show Log'
+    } else {
+        $script:Ui.LogPanel.Visibility = [System.Windows.Visibility]::Visible
+        $script:Ui.BtnToggleLog.Content = 'Hide Log'
+    }
+})
+
+$script:Ui.AppList.AddHandler(
+    [System.Windows.Controls.Primitives.ButtonBase]::ClickEvent,
+    [System.Windows.RoutedEventHandler]{
+        param($sender, $e)
+        Update-WbkSelectedCount
+    }
+)
+
+$script:Window.Add_Closing({
+    param($sender, $e)
+    if ($script:Busy) {
+        $answer = [System.Windows.MessageBox]::Show($script:Window, 'A removal is still running. Close anyway?', 'Windows Bloat Killer', 'YesNo', 'Warning')
+        if ($answer -ne [System.Windows.MessageBoxResult]::Yes) {
+            $e.Cancel = $true
+        }
+    }
+})
+
+Set-WbkTabVisual
+Add-WbkLog 'Windows Bloat Killer started.'
+if ($script:IsAdmin) {
+    Add-WbkLog '[OK] Running as Administrator. Provisioned and all-user removal are available.'
+} else {
+    Add-WbkLog '[WARN] Not running as Administrator. Current-user uninstall still works.'
+}
+
+$script:Window.Add_ContentRendered({
+    try {
+        Update-WbkScan
+    } catch {
+        Add-WbkLog ('[ERR] Scan failed: ' + $_.Exception.Message)
+        Set-WbkStatus 'Scan failed.'
+    }
+})
+
+try {
+    [void]$script:Window.ShowDialog()
+} catch {
+    Write-WbkHost ('Windows Bloat Killer could not open its window: ' + $_.Exception.Message)
+} finally {
+    $ErrorActionPreference = $wbkPrevEap
+}
