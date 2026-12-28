@@ -31,6 +31,8 @@ Start PowerShell as Administrator if you want to:
 
 Without Administrator, those two options stay off.
 
+If you run as Administrator but leave **Remove for all users** unchecked, removal only affects your user account. Apps that are still installed for other users stay on those accounts, and the log reports a warning.
+
 ## What it will not touch
 
 Critical packages stay hidden and are blocked again right before removal. That includes the Microsoft Store, winget (`Microsoft.DesktopAppInstaller`), VCLibs, UI XAML, .NET Native, Windows App Runtime, Windows Security, the shell, Start menu, Settings, sign-in components, WebView2, and media codecs.
@@ -53,4 +55,4 @@ Switch to **All Microsoft Apps** to also list cataloged Recommended Bloat and Mi
 
 Removal cannot be undone from this tool. Apps can be reinstalled later from the Microsoft Store.
 
-The window needs an STA thread. Windows PowerShell uses STA by default. If a session is MTA and the script was started from a file, it relaunches itself in STA. If it was piped in, it prints a short message instead.
+The window needs an STA thread. Windows PowerShell uses STA by default. If a session is MTA and the script was started from a file, it relaunches itself in STA, including when the script path contains spaces. If it was piped in, it prints a short message instead.

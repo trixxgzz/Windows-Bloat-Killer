@@ -30,15 +30,23 @@ function Test-WbkAdmin {
 
 function Get-WbkScriptPath {
     # Empty when the script is piped (irm | iex). The GUI does not depend on it.
-    try {
-        if ($MyInvocation -and $MyInvocation.MyCommand -and $MyInvocation.MyCommand.Path) {
-            return [string]$MyInvocation.MyCommand.Path
-        }
-    } catch { }
+    # $MyInvocation inside this function is the function call, so use script-scope paths.
     try {
         if ($PSCommandPath) { return [string]$PSCommandPath }
     } catch { }
+    try {
+        if ($MyInvocation -and $MyInvocation.ScriptName) {
+            return [string]$MyInvocation.ScriptName
+        }
+    } catch { }
     return $null
+}
+
+function ConvertTo-WbkProcessArgument {
+    param([string]$Value)
+    if ($null -eq $Value) { return '""' }
+    if ($Value -notmatch '[\s"]') { return $Value }
+    return ('"' + ($Value -replace '"', '""') + '"')
 }
 
 function Get-WbkHostExe {
@@ -62,7 +70,7 @@ if ($wbkApartment -ne [System.Threading.ApartmentState]::STA) {
     if ($wbkPath -and (Test-Path -LiteralPath $wbkPath)) {
         Write-WbkHost 'This session is not STA. Relaunching Windows Bloat Killer in STA mode...'
         $wbkExe = Get-WbkHostExe
-        $wbkArgs = @('-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', $wbkPath)
+        $wbkArgs = '-NoProfile -STA -ExecutionPolicy Bypass -File ' + (ConvertTo-WbkProcessArgument $wbkPath)
         try {
             Start-Process -FilePath $wbkExe -ArgumentList $wbkArgs | Out-Null
         } catch {
@@ -91,6 +99,7 @@ try {
 }
 
 if (-not ('BloatKiller.AppItem' -as [type])) {
+  try {
     Add-Type -Language CSharp -TypeDefinition @'
 using System;
 using System.ComponentModel;
@@ -161,6 +170,11 @@ namespace BloatKiller {
     }
 }
 '@
+  } catch {
+    Write-WbkHost ('Could not compile the app list item type: ' + $_.Exception.Message)
+    $ErrorActionPreference = $wbkPrevEap
+    return
+  }
 }
 
 $script:IsAdmin = Test-WbkAdmin
@@ -173,6 +187,7 @@ $script:LastScanPresent = 0
 $script:LastScanRemoved = 0
 $script:LastScanHid = 0
 $script:Busy = $false
+$script:AbortWork = $false
 $script:ProtectedSkipped = 0
 $script:Ui = @{}
 $script:Window = $null
@@ -371,36 +386,59 @@ function Test-WbkMicrosoftPublisher {
     return $false
 }
 
+function Test-WbkCommand {
+    param([string]$Name)
+    try {
+        return [bool](Get-Command -Name $Name -ErrorAction SilentlyContinue)
+    } catch {
+        return $false
+    }
+}
+
 function Import-WbkAppxModule {
     try {
         Import-Module Appx -ErrorAction Stop
-        return $true
-    } catch {
-        if ($PSVersionTable.PSVersion.Major -ge 6) {
-            try {
-                Import-Module Appx -UseWindowsPowerShell -ErrorAction Stop
-                return $true
-            } catch {
-                return $false
-            }
-        }
-        return $false
+        if (Test-WbkCommand 'Get-AppxPackage') { return $true }
+    } catch { }
+    if ($PSVersionTable.PSVersion.Major -ge 6) {
+        try {
+            Import-Module Appx -UseWindowsPowerShell -ErrorAction Stop
+            if (Test-WbkCommand 'Get-AppxPackage') { return $true }
+        } catch { }
     }
+    return $false
 }
 
 function Import-WbkDismModule {
     try {
         Import-Module Dism -ErrorAction Stop
-        return $true
+        if (Test-WbkCommand 'Get-AppxProvisionedPackage') { return $true }
+    } catch { }
+    if ($PSVersionTable.PSVersion.Major -ge 6) {
+        try {
+            Import-Module Dism -UseWindowsPowerShell -ErrorAction Stop
+            if (Test-WbkCommand 'Get-AppxProvisionedPackage') { return $true }
+        } catch { }
+    }
+    return $false
+}
+
+function Import-WbkAppxCompatModule {
+    if ($PSVersionTable.PSVersion.Major -lt 6) { return $false }
+    try {
+        Import-Module Appx -UseWindowsPowerShell -ErrorAction Stop
+        return (Test-WbkCommand 'Get-AppxPackage')
     } catch {
-        if ($PSVersionTable.PSVersion.Major -ge 6) {
-            try {
-                Import-Module Dism -UseWindowsPowerShell -ErrorAction Stop
-                return $true
-            } catch {
-                return $false
-            }
-        }
+        return $false
+    }
+}
+
+function Import-WbkDismCompatModule {
+    if ($PSVersionTable.PSVersion.Major -lt 6) { return $false }
+    try {
+        Import-Module Dism -UseWindowsPowerShell -ErrorAction Stop
+        return (Test-WbkCommand 'Get-AppxProvisionedPackage')
+    } catch {
         return $false
     }
 }
@@ -422,12 +460,13 @@ function Invoke-WbkUiPump {
     } catch { }
 }
 
-[xml]$xaml = @'
+try {
+    [xml]$xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Windows Bloat Killer"
         Height="780" Width="1260"
-        MinHeight="640" MinWidth="1040"
+        MinHeight="640" MinWidth="1120"
         WindowStartupLocation="CenterScreen"
         Background="#0F1117"
         FontFamily="Segoe UI"
@@ -613,7 +652,10 @@ function Invoke-WbkUiPump {
       </StackPanel>
     </Border>
 
-    <ListView x:Name="AppList" Grid.Row="3" SelectionMode="Extended">
+    <ListView x:Name="AppList" Grid.Row="3" SelectionMode="Extended"
+              ScrollViewer.HorizontalScrollBarVisibility="Auto"
+              ScrollViewer.VerticalScrollBarVisibility="Auto"
+              ScrollViewer.CanContentScroll="True">
       <ListView.View>
         <GridView>
           <GridViewColumn Width="54" Header="">
@@ -681,8 +723,6 @@ function Invoke-WbkUiPump {
   </Grid>
 </Window>
 '@
-
-try {
     $reader = New-Object System.Xml.XmlNodeReader $xaml
     $script:Window = [Windows.Markup.XamlReader]::Load($reader)
 } catch {
@@ -709,8 +749,20 @@ foreach ($name in @(
     $script:Ui[$name] = Find-Wbk $name
 }
 
+function Test-WbkUiReady {
+    try {
+        if ($script:AbortWork) { return $false }
+        if ($null -eq $script:Window) { return $false }
+        if ($null -eq $script:Ui -or $null -eq $script:Ui.LogBox) { return $false }
+        return $true
+    } catch {
+        return $false
+    }
+}
+
 function Add-WbkLog {
     param([string]$Message)
+    if (-not (Test-WbkUiReady)) { return }
     $stamp = Get-Date -Format 'HH:mm:ss'
     $line = '[' + $stamp + '] ' + $Message
     $script:Ui.LogBox.AppendText($line + [Environment]::NewLine)
@@ -719,6 +771,7 @@ function Add-WbkLog {
 
 function Set-WbkStatus {
     param([string]$Message)
+    if (-not (Test-WbkUiReady)) { return }
     $script:Ui.StatusText.Text = $Message
 }
 
@@ -735,10 +788,11 @@ function Get-WbkSelectedApps {
     foreach ($app in $script:AllApps) {
         if ($app.IsSelected -and (Test-WbkCanSelect $app)) { [void]$selected.Add($app) }
     }
-    return $selected
+    return ,@($selected.ToArray())
 }
 
 function Update-WbkSelectedCount {
+    if (-not (Test-WbkUiReady)) { return }
     $count = 0
     foreach ($app in $script:AllApps) {
         if ($app.IsSelected -and (Test-WbkCanSelect $app)) { $count++ }
@@ -774,6 +828,7 @@ function Update-WbkVisibleList {
         if (Test-WbkVisible $app) { [void]$visible.Add($app) }
     }
     $script:VisibleApps = $visible
+    if (-not (Test-WbkUiReady)) { return }
     $script:Ui.AppList.ItemsSource = $null
     $script:Ui.AppList.ItemsSource = $visible
     Update-WbkSelectedCount
@@ -1006,11 +1061,48 @@ function Add-WbkInstalledPackages {
     }
 }
 
+function Get-WbkLivePackages {
+    param([string]$Name, [bool]$AllUsers)
+    if ($AllUsers -and $script:IsAdmin) {
+        return ,@(Get-AppxPackage -AllUsers -Name $Name -ErrorAction SilentlyContinue)
+    }
+    return ,@(Get-AppxPackage -Name $Name -ErrorAction SilentlyContinue)
+}
+
+function Get-WbkLiveFullNames {
+    param($App, [bool]$AllUsers)
+    $names = New-Object System.Collections.Generic.List[string]
+    $queried = $false
+    try {
+        $live = Get-WbkLivePackages -Name $App.PackageName -AllUsers $AllUsers
+        $queried = $true
+        foreach ($pkg in $live) {
+            if ($null -eq $pkg) { continue }
+            if ([bool](Get-WbkProp $pkg 'IsResourcePackage')) { continue }
+            $full = [string](Get-WbkProp $pkg 'PackageFullName')
+            if ($full -and (-not $names.Contains($full))) { [void]$names.Add($full) }
+        }
+    } catch { }
+    if (-not $queried) {
+        foreach ($full in @($App.PackageFullNames)) {
+            if ($full -and (-not $names.Contains([string]$full))) { [void]$names.Add([string]$full) }
+        }
+    }
+    return ,@($names.ToArray())
+}
+
 function Update-WbkScan {
+    $startedBusy = $false
+    if (-not $script:Busy) {
+        Set-WbkBusy $true
+        $startedBusy = $true
+    }
+    try {
     $script:AllApps.Clear()
     $script:ProtectedSkipped = 0
     Set-WbkStatus 'Scanning installed apps...'
     Invoke-WbkUiPump
+    if ($script:AbortWork) { return }
 
     if (-not (Import-WbkAppxModule)) {
         $script:LastScanPresent = 0
@@ -1030,7 +1122,19 @@ function Update-WbkScan {
         Add-WbkInstalledPackages -Map $map -Packages $packages
         $installedScanOk = $true
     } catch {
-        Add-WbkLog ('[ERR] Get-AppxPackage failed: ' + $_.Exception.Message)
+        $scanError = $_.Exception.Message
+        if (Import-WbkAppxCompatModule) {
+            try {
+                $packages = @(Get-AppxPackage -ErrorAction Stop)
+                Add-WbkInstalledPackages -Map $map -Packages $packages
+                $installedScanOk = $true
+                Add-WbkLog '[WARN] Appx scan used the Windows PowerShell compatibility session.'
+            } catch {
+                Add-WbkLog ('[ERR] Get-AppxPackage failed: ' + $_.Exception.Message)
+            }
+        } else {
+            Add-WbkLog ('[ERR] Get-AppxPackage failed: ' + $scanError)
+        }
     }
 
     if ($script:IsAdmin) {
@@ -1038,19 +1142,46 @@ function Update-WbkScan {
             $allUserPackages = @(Get-AppxPackage -AllUsers -ErrorAction Stop)
             Add-WbkInstalledPackages -Map $map -Packages $allUserPackages
         } catch {
-            Add-WbkLog ('[WARN] Could not list apps for all users: ' + $_.Exception.Message)
+            $allUsersError = $_.Exception.Message
+            if (Import-WbkAppxCompatModule) {
+                try {
+                    $allUserPackages = @(Get-AppxPackage -AllUsers -ErrorAction Stop)
+                    Add-WbkInstalledPackages -Map $map -Packages $allUserPackages
+                } catch {
+                    Add-WbkLog ('[WARN] Could not list apps for all users: ' + $_.Exception.Message)
+                }
+            } else {
+                Add-WbkLog ('[WARN] Could not list apps for all users: ' + $allUsersError)
+            }
         }
 
         if (Import-WbkDismModule) {
             try {
                 $provisioned = @(Get-AppxProvisionedPackage -Online -ErrorAction Stop)
-                foreach ($prov in $provisioned) {
+            } catch {
+                $provError = $_.Exception.Message
+                $provisioned = @()
+                if (Import-WbkDismCompatModule) {
+                    try {
+                        $provisioned = @(Get-AppxProvisionedPackage -Online -ErrorAction Stop)
+                    } catch {
+                        Add-WbkLog ('[WARN] Could not read provisioned packages: ' + $_.Exception.Message)
+                    }
+                } else {
+                    Add-WbkLog ('[WARN] Could not read provisioned packages: ' + $provError)
+                }
+            }
+            try {
+                foreach ($prov in @($provisioned)) {
                     if ($null -eq $prov) { continue }
                     $display = [string](Get-WbkProp $prov 'DisplayName')
                     $provName = [string](Get-WbkProp $prov 'PackageName')
                     $version = ''
                     $verObj = Get-WbkProp $prov 'Version'
                     if ($null -ne $verObj) { $version = [string]$verObj }
+                    if ([string]::IsNullOrWhiteSpace($display) -and $provName) {
+                        $display = ([string]$provName -split '_')[0]
+                    }
                     if ([string]::IsNullOrWhiteSpace($display)) { continue }
                     Add-WbkScanRecord -Map $map -Name $display -DisplayName $display -Version $version -Publisher '' -SignatureKind '' -IsFramework $false -NonRemovable $false -IsResource $false -PackageFullName '' -ProvisionedPackageName $provName -SeenInstalled $false
                 }
@@ -1113,17 +1244,16 @@ function Update-WbkScan {
     Update-WbkVisibleList
     $msg = Update-WbkScanStatus
     Add-WbkLog ('[OK] Found ' + $presentCount + ' removable apps and ' + $removedCount + ' removed catalog apps. Hid ' + $script:ProtectedSkipped + ' protected system packages.')
+    } finally {
+        if ($startedBusy) { Set-WbkBusy $false }
+    }
 }
 
 function Test-WbkStillInstalled {
     param($App, [bool]$AllUsers)
     $still = $false
     try {
-        if ($AllUsers -and $script:IsAdmin) {
-            $found = @(Get-AppxPackage -AllUsers -Name $App.PackageName -ErrorAction SilentlyContinue)
-        } else {
-            $found = @(Get-AppxPackage -Name $App.PackageName -ErrorAction SilentlyContinue)
-        }
+        $found = Get-WbkLivePackages -Name $App.PackageName -AllUsers $AllUsers
         foreach ($pkg in $found) {
             if ($null -eq $pkg) { continue }
             $isResource = [bool](Get-WbkProp $pkg 'IsResourcePackage')
@@ -1135,15 +1265,24 @@ function Test-WbkStillInstalled {
     return $still
 }
 
+function Test-WbkProvisionedNameMatch {
+    param($Prov, [string]$PackageName)
+    if ($null -eq $Prov -or [string]::IsNullOrWhiteSpace($PackageName)) { return $false }
+    $display = [string](Get-WbkProp $Prov 'DisplayName')
+    $provName = [string](Get-WbkProp $Prov 'PackageName')
+    if ($display -ieq $PackageName) { return $true }
+    if ($provName -and ($provName -ieq $PackageName)) { return $true }
+    if ($provName -and $provName.StartsWith(($PackageName + '_'), [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    return $false
+}
+
 function Test-WbkStillProvisioned {
     param($App)
     if (-not $script:IsAdmin) { return $false }
     try {
         $provisioned = @(Get-AppxProvisionedPackage -Online -ErrorAction Stop)
         foreach ($prov in $provisioned) {
-            if ($null -eq $prov) { continue }
-            $display = [string](Get-WbkProp $prov 'DisplayName')
-            if ($display -ieq $App.PackageName) { return $true }
+            if (Test-WbkProvisionedNameMatch -Prov $prov -PackageName $App.PackageName) { return $true }
         }
     } catch { }
     return $false
@@ -1153,13 +1292,11 @@ function Test-WbkLiveProtected {
     param($App, [bool]$AllUsers)
     if (Test-WbkProtectedName $App.PackageName) { return $true }
     try {
-        if ($AllUsers -and $script:IsAdmin) {
-            $found = @(Get-AppxPackage -AllUsers -Name $App.PackageName -ErrorAction SilentlyContinue)
-        } else {
-            $found = @(Get-AppxPackage -Name $App.PackageName -ErrorAction SilentlyContinue)
-        }
+        $checkAllUsers = [bool]($script:IsAdmin -or $AllUsers)
+        $found = Get-WbkLivePackages -Name $App.PackageName -AllUsers $checkAllUsers
         foreach ($pkg in $found) {
             if ($null -eq $pkg) { continue }
+            if ([bool](Get-WbkProp $pkg 'IsResourcePackage')) { continue }
             if ([bool](Get-WbkProp $pkg 'IsFramework')) { return $true }
             $nr = Get-WbkProp $pkg 'NonRemovable'
             if ($null -ne $nr -and [bool]$nr) { return $true }
@@ -1186,26 +1323,22 @@ function Remove-WbkApp {
 
     $notes = New-Object System.Collections.Generic.List[string]
     $fullNames = @()
-    foreach ($full in @($App.PackageFullNames)) {
+    $liveNames = Get-WbkLiveFullNames -App $App -AllUsers $AllUsers
+    foreach ($full in $liveNames) {
         if ($full) { $fullNames += [string]$full }
     }
 
-    if ($fullNames.Count -eq 0) {
-        try {
-            if ($AllUsers -and $script:IsAdmin) {
-                $live = @(Get-AppxPackage -AllUsers -Name $App.PackageName -ErrorAction SilentlyContinue)
-            } else {
-                $live = @(Get-AppxPackage -Name $App.PackageName -ErrorAction SilentlyContinue)
+    if ((-not $AllUsers) -and $script:IsAdmin -and ($fullNames.Count -eq 0)) {
+        if (Test-WbkStillInstalled -App $App -AllUsers $true) {
+            if (-not $RemoveProvisioned) {
+                Add-WbkLog ('[WARN] ' + $App.FriendlyName + ' (' + $App.PackageName + ') is installed for other users. Enable Remove for all users to remove it.')
+                return 'WARN'
             }
-            foreach ($pkg in $live) {
-                if ($null -eq $pkg) { continue }
-                $full = [string](Get-WbkProp $pkg 'PackageFullName')
-                if ($full) { $fullNames += $full }
-            }
-        } catch { }
+        }
     }
 
     foreach ($full in $fullNames) {
+        if (-not $full) { continue }
         try {
             if ($AllUsers -and $script:IsAdmin) {
                 Remove-AppxPackage -Package $full -AllUsers -ErrorAction Stop
@@ -1226,9 +1359,7 @@ function Remove-WbkApp {
             try {
                 $provisioned = @(Get-AppxProvisionedPackage -Online -ErrorAction Stop)
                 foreach ($prov in $provisioned) {
-                    if ($null -eq $prov) { continue }
-                    $display = [string](Get-WbkProp $prov 'DisplayName')
-                    if ($display -ieq $App.PackageName) {
+                    if (Test-WbkProvisionedNameMatch -Prov $prov -PackageName $App.PackageName) {
                         $pn = [string](Get-WbkProp $prov 'PackageName')
                         if ($pn) { $provNames += $pn }
                     }
@@ -1278,6 +1409,11 @@ function Remove-WbkApp {
         return 'WARN'
     }
 
+    if ((-not $AllUsers) -and $script:IsAdmin -and (Test-WbkStillInstalled -App $App -AllUsers $true)) {
+        Add-WbkLog ('[WARN] ' + $label + ' was removed for the current user, but it is still installed for other users. Enable Remove for all users to remove those copies.')
+        return 'WARN'
+    }
+
     $extra = ''
     if ($RemoveProvisioned -and $script:IsAdmin -and $App.IsProvisioned) { $extra = ', provisioned package removed' }
     if ($AllUsers -and $script:IsAdmin) { $extra = $extra + ', all users' }
@@ -1288,7 +1424,7 @@ function Remove-WbkApp {
 function Invoke-WbkKill {
     if ($script:Busy) { return }
     $selected = Get-WbkSelectedApps
-    if ($selected.Count -eq 0) {
+    if ($null -eq $selected -or $selected.Count -eq 0) {
         [void][System.Windows.MessageBox]::Show($script:Window, 'Select at least one app first.', 'Windows Bloat Killer', 'OK', 'Information')
         return
     }
@@ -1322,6 +1458,7 @@ function Invoke-WbkKill {
     $allUsers = [bool]($script:Ui.ChkAllUsers.IsChecked -and $script:IsAdmin)
     $removeProv = [bool]($script:Ui.ChkProvisioned.IsChecked -and $script:IsAdmin)
 
+    $script:AbortWork = $false
     Set-WbkBusy $true
     $script:Ui.Progress.Minimum = 0
     $script:Ui.Progress.Maximum = $selected.Count
@@ -1332,32 +1469,39 @@ function Invoke-WbkKill {
     $index = 0
 
     Add-WbkLog ('Starting removal of ' + $selected.Count + ' app(s).')
-    foreach ($app in $selected) {
-        $index++
-        Set-WbkStatus ('Removing ' + $index + ' of ' + $selected.Count + ': ' + $app.FriendlyName)
-        Invoke-WbkUiPump
-        try {
-            $result = Remove-WbkApp -App $app -AllUsers $allUsers -RemoveProvisioned $removeProv
-        } catch {
-            $result = 'ERR'
-            Add-WbkLog ('[ERR] ' + $app.FriendlyName + ' (' + $app.PackageName + ') - ' + $_.Exception.Message)
-        }
-        if ($result -eq 'OK') { $ok++ }
-        elseif ($result -eq 'WARN') { $warn++ }
-        else { $err++ }
-        $script:Ui.Progress.Value = $index
-        Invoke-WbkUiPump
-    }
-
-    $summary = 'Done. OK: ' + $ok + '  WARN: ' + $warn + '  ERR: ' + $err
-    Add-WbkLog $summary
-    Set-WbkBusy $false
     try {
-        Update-WbkScan
-    } catch {
-        Add-WbkLog ('[ERR] Refresh after removal failed: ' + $_.Exception.Message)
+        foreach ($app in $selected) {
+            if ($script:AbortWork) { break }
+            $index++
+            Set-WbkStatus ('Removing ' + $index + ' of ' + $selected.Count + ': ' + $app.FriendlyName)
+            Invoke-WbkUiPump
+            if ($script:AbortWork) { break }
+            try {
+                $result = Remove-WbkApp -App $app -AllUsers $allUsers -RemoveProvisioned $removeProv
+            } catch {
+                $result = 'ERR'
+                Add-WbkLog ('[ERR] ' + $app.FriendlyName + ' (' + $app.PackageName + ') - ' + $_.Exception.Message)
+            }
+            if ($result -eq 'OK') { $ok++ }
+            elseif ($result -eq 'WARN') { $warn++ }
+            else { $err++ }
+            if (Test-WbkUiReady) { $script:Ui.Progress.Value = $index }
+            Invoke-WbkUiPump
+        }
+
+        if ($script:AbortWork) { return }
+
+        $summary = 'Done. OK: ' + $ok + '  WARN: ' + $warn + '  ERR: ' + $err
+        Add-WbkLog $summary
+        try {
+            Update-WbkScan
+        } catch {
+            Add-WbkLog ('[ERR] Refresh after removal failed: ' + $_.Exception.Message)
+        }
+        Set-WbkStatus $summary
+    } finally {
+        Set-WbkBusy $false
     }
-    Set-WbkStatus $summary
 }
 
 if ($script:IsAdmin) {
@@ -1383,19 +1527,23 @@ if ($script:IsAdmin) {
 }
 
 $script:Ui.SearchBox.Add_TextChanged({
-    $script:SearchText = [string]$script:Ui.SearchBox.Text
-    Update-WbkVisibleList
+    if ($script:Busy) { return }
+    try {
+        $script:SearchText = [string]$script:Ui.SearchBox.Text
+        Update-WbkVisibleList
+    } catch { }
 })
 
-$script:Ui.ViewInstalled.Add_Click({ Set-WbkViewMode 'Installed' })
-$script:Ui.ViewAllMicrosoft.Add_Click({ Set-WbkViewMode 'AllMicrosoft' })
+$script:Ui.ViewInstalled.Add_Click({ if (-not $script:Busy) { Set-WbkViewMode 'Installed' } })
+$script:Ui.ViewAllMicrosoft.Add_Click({ if (-not $script:Busy) { Set-WbkViewMode 'AllMicrosoft' } })
 
-$script:Ui.TabAll.Add_Click({ $script:CategoryFilter = 'All'; Set-WbkTabVisual; Update-WbkVisibleList })
-$script:Ui.TabRecommended.Add_Click({ $script:CategoryFilter = 'Recommended Bloat'; Set-WbkTabVisual; Update-WbkVisibleList })
-$script:Ui.TabMicrosoft.Add_Click({ $script:CategoryFilter = 'Microsoft Apps'; Set-WbkTabVisual; Update-WbkVisibleList })
-$script:Ui.TabOther.Add_Click({ $script:CategoryFilter = 'Other Store Apps'; Set-WbkTabVisual; Update-WbkVisibleList })
+$script:Ui.TabAll.Add_Click({ if ($script:Busy) { return }; $script:CategoryFilter = 'All'; Set-WbkTabVisual; Update-WbkVisibleList })
+$script:Ui.TabRecommended.Add_Click({ if ($script:Busy) { return }; $script:CategoryFilter = 'Recommended Bloat'; Set-WbkTabVisual; Update-WbkVisibleList })
+$script:Ui.TabMicrosoft.Add_Click({ if ($script:Busy) { return }; $script:CategoryFilter = 'Microsoft Apps'; Set-WbkTabVisual; Update-WbkVisibleList })
+$script:Ui.TabOther.Add_Click({ if ($script:Busy) { return }; $script:CategoryFilter = 'Other Store Apps'; Set-WbkTabVisual; Update-WbkVisibleList })
 
 $script:Ui.BtnSelectRecommended.Add_Click({
+    if ($script:Busy) { return }
     foreach ($app in $script:AllApps) {
         if (($app.Category -eq 'Recommended Bloat') -and (Test-WbkCanSelect $app)) { $app.IsSelected = $true }
     }
@@ -1403,6 +1551,7 @@ $script:Ui.BtnSelectRecommended.Add_Click({
 })
 
 $script:Ui.BtnSelectVisible.Add_Click({
+    if ($script:Busy) { return }
     foreach ($app in $script:VisibleApps) {
         if (Test-WbkCanSelect $app) { $app.IsSelected = $true }
     }
@@ -1410,6 +1559,7 @@ $script:Ui.BtnSelectVisible.Add_Click({
 })
 
 $script:Ui.BtnClearSelection.Add_Click({
+    if ($script:Busy) { return }
     foreach ($app in $script:AllApps) { $app.IsSelected = $false }
     Update-WbkSelectedCount
 })
@@ -1455,9 +1605,11 @@ $script:Ui.AppList.AddHandler(
 $script:Window.Add_Closing({
     param($sender, $e)
     if ($script:Busy) {
-        $answer = [System.Windows.MessageBox]::Show($script:Window, 'A removal is still running. Close anyway?', 'Windows Bloat Killer', 'YesNo', 'Warning')
+        $answer = [System.Windows.MessageBox]::Show($script:Window, 'A scan or removal is still running. Close anyway?', 'Windows Bloat Killer', 'YesNo', 'Warning')
         if ($answer -ne [System.Windows.MessageBoxResult]::Yes) {
             $e.Cancel = $true
+        } else {
+            $script:AbortWork = $true
         }
     }
 })
